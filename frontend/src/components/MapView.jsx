@@ -1,0 +1,390 @@
+import { useEffect, useRef, useState } from 'react'
+import L from 'leaflet'
+import { formatPercent, getRiskStyle, normalizeProvId } from '../utils/riskHelpers'
+
+const INDONESIA_CENTER = [-2.2, 118.0]
+const INDONESIA_ZOOM = 5
+
+const BASEMAPS = {
+  dark: {
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+    labelUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
+    attribution: '&copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors',
+  },
+  satellite: {
+    url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+    labelUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+    attribution: '&copy; Esri World Imagery',
+  },
+}
+
+export default function MapView({
+  provincesGeo,
+  zonesGeo,
+  provinceSummaries,
+  zones,
+  predictions,
+  activeHotspots,
+  horizon,
+  showHeatmap,
+  showHotspots,
+  basemap,
+  selectedProvinceId,
+  selectedZone,
+  flyTarget,
+  onSelectProvince,
+  onSelectZone,
+}) {
+  const containerRef = useRef(null)
+  const mapRef = useRef(null)
+  const tileLayerRef = useRef(null)
+  const labelTileLayerRef = useRef(null)
+  const provLayerRef = useRef(null)
+  const zoneLayerRef = useRef(null)
+  const heatLayerRef = useRef(null)
+  const hotspotLayerRef = useRef(null)
+
+  const [zoomLevel, setZoomLevel] = useState(INDONESIA_ZOOM)
+  const [heatReady, setHeatReady] = useState(false)
+
+  // 1. Inisialisasi peta Leaflet & muat plugin leaflet.heat secara aman di Vite
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return
+
+    window.L = L
+    import('leaflet.heat')
+      .then(() => setHeatReady(true))
+      .catch((err) => console.warn('Gagal memuat leaflet.heat:', err))
+
+    const map = L.map(containerRef.current, {
+      center: INDONESIA_CENTER,
+      zoom: INDONESIA_ZOOM,
+      minZoom: 4,
+      maxZoom: 15,
+      zoomControl: false,
+      preferCanvas: true,
+    })
+
+    // Pane khusus agar label nama wilayah tampil di atas warna poligon tanpa menghalangi klik
+    map.createPane('basemapLabels')
+    map.getPane('basemapLabels').style.zIndex = 450
+    map.getPane('basemapLabels').style.pointerEvents = 'none'
+
+    L.control.zoom({ position: 'bottomleft' }).addTo(map)
+
+    tileLayerRef.current = L.tileLayer(BASEMAPS.dark.url, {
+      attribution: BASEMAPS.dark.attribution,
+      maxZoom: 18,
+    }).addTo(map)
+
+    labelTileLayerRef.current = L.tileLayer(BASEMAPS.dark.labelUrl, {
+      pane: 'basemapLabels',
+      maxZoom: 18,
+    }).addTo(map)
+
+    map.on('zoomend', () => {
+      setZoomLevel(map.getZoom())
+    })
+
+    mapRef.current = map
+
+    return () => {
+      map.remove()
+      mapRef.current = null
+    }
+  }, [])
+
+  // 2. Ganti basemap (Dark vs Satelit) beserta layer labelnya
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current)
+    }
+    if (labelTileLayerRef.current) {
+      map.removeLayer(labelTileLayerRef.current)
+    }
+
+    const cfg = BASEMAPS[basemap] || BASEMAPS.dark
+    tileLayerRef.current = L.tileLayer(cfg.url, {
+      attribution: cfg.attribution,
+      maxZoom: 18,
+    }).addTo(map)
+    tileLayerRef.current.bringToBack()
+
+    labelTileLayerRef.current = L.tileLayer(cfg.labelUrl, {
+      pane: 'basemapLabels',
+      maxZoom: 18,
+    }).addTo(map)
+  }, [basemap])
+
+  // 3. Layer Koroplet 38 Provinsi
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !provincesGeo) return
+
+    if (provLayerRef.current) {
+      map.removeLayer(provLayerRef.current)
+    }
+
+    const isZoomedIn = zoomLevel >= 7
+
+    const layer = L.geoJSON(provincesGeo, {
+      style: (feature) => {
+        const pid = normalizeProvId(feature.properties.province_id)
+        const summary = provinceSummaries.get(pid)
+        const isUrban = Boolean(summary?.is_urban_masked || feature.properties.is_urban_masked)
+        const st = getRiskStyle(summary?.maxProb ?? null, isUrban)
+        const isSelected = selectedProvinceId === pid
+
+        return {
+          fillColor: st.fill,
+          fillOpacity: isZoomedIn ? 0.18 : isSelected ? 0.8 : 0.62,
+          color: isSelected ? '#ffffff' : st.stroke,
+          weight: isSelected ? 2.5 : 1,
+          dashArray: isUrban ? '4 4' : null,
+        }
+      },
+      onEachFeature: (feature, fLayer) => {
+        const pid = normalizeProvId(feature.properties.province_id)
+        const summary = provinceSummaries.get(pid)
+        const name = summary?.name || feature.properties.name
+        const isUrban = Boolean(summary?.is_urban_masked)
+        const riskText = isUrban
+          ? 'Zona Perkotaan (Dikecualikan)'
+          : `${summary?.riskCategory || '—'} (${formatPercent(summary?.maxProb, 1)})`
+
+        fLayer.bindTooltip(
+          `<div style="font-size:12px;line-height:1.4">
+            <strong>${name}</strong><br/>
+            Risiko H+${horizon}: <strong>${riskText}</strong><br/>
+            Titik panas 24j: ${summary?.hotspotCount ?? 0}
+          </div>`,
+          { sticky: true, direction: 'top', opacity: 0.95 }
+        )
+
+        fLayer.on('click', () => {
+          onSelectProvince(pid)
+          try {
+            map.fitBounds(fLayer.getBounds(), { padding: [45, 45], maxZoom: 8 })
+          } catch {
+            if (summary?.centroid_lat && summary?.centroid_lon) {
+              map.flyTo([summary.centroid_lat, summary.centroid_lon], 8, { duration: 0.8 })
+            }
+          }
+        })
+      },
+    }).addTo(map)
+
+    provLayerRef.current = layer
+  }, [provincesGeo, provinceSummaries, horizon, selectedProvinceId, zoomLevel, onSelectProvince])
+
+  // 4. Layer Zoom-In Progresif: Poligon 146 Kecamatan + Label Nama (muncul saat zoom >= 7)
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+
+    if (zoneLayerRef.current) {
+      map.removeLayer(zoneLayerRef.current)
+      zoneLayerRef.current = null
+    }
+
+    if (!zonesGeo || zoomLevel < 7) return
+
+    const predByZone = new Map()
+    for (const p of predictions) {
+      if (Number(p.horizon) === Number(horizon)) predByZone.set(p.zone_id, p)
+    }
+    const zoneMetaById = new Map(zones.map((z) => [z.zone_id, z]))
+
+    const group = L.layerGroup()
+
+    const polyLayer = L.geoJSON(zonesGeo, {
+      style: (feature) => {
+        const zid = feature.properties.zone_id
+        const pred = predByZone.get(zid)
+        const st = getRiskStyle(pred?.prob_calibrated ?? null, false)
+        const isPicked = selectedZone?.zone_id === zid
+
+        return {
+          fillColor: st.fill,
+          fillOpacity: isPicked ? 0.82 : 0.62,
+          color: isPicked ? '#ffffff' : '#0f172a',
+          weight: isPicked ? 2.5 : 1.2,
+        }
+      },
+      onEachFeature: (feature, fLayer) => {
+        const zid = feature.properties.zone_id
+        const zMeta = zoneMetaById.get(zid) || feature.properties
+        const pred = predByZone.get(zid)
+        const st = getRiskStyle(pred?.prob_calibrated ?? null, false)
+
+        fLayer.bindTooltip(
+          `<div style="font-size:12px;line-height:1.4">
+            <strong>Kec. ${zMeta.kecamatan_name}</strong><br/>
+            ${zMeta.kabupaten_name || ''}<br/>
+            Risiko H+${horizon}: <strong>${st.label} (${formatPercent(pred?.prob_calibrated, 1)})</strong>
+          </div>`,
+          { sticky: true, direction: 'top' }
+        )
+
+        fLayer.on('click', (e) => {
+          L.DomEvent.stopPropagation(e)
+          if (zMeta) onSelectZone(zMeta)
+        })
+
+        // Label nama kecamatan langsung di atas poligon
+        const lat = Number(zMeta.lat)
+        const lon = Number(zMeta.lon)
+        const center =
+          !Number.isNaN(lat) && !Number.isNaN(lon)
+            ? [lat, lon]
+            : fLayer.getBounds().getCenter()
+
+        const pctText = pred ? ` · ${formatPercent(pred.prob_calibrated, 0)}` : ''
+        const labelIcon = L.divIcon({
+          className: 'zone-map-label',
+          html: `<div class="zone-map-label-pill">${zMeta.kecamatan_name}${pctText}</div>`,
+          iconSize: [0, 0],
+        })
+
+        L.marker(center, {
+          icon: labelIcon,
+          interactive: false,
+          keyboard: false,
+        }).addTo(group)
+      },
+    })
+
+    polyLayer.addTo(group)
+    group.addTo(map)
+    zoneLayerRef.current = group
+  }, [zonesGeo, zones, predictions, horizon, zoomLevel, selectedZone, onSelectZone])
+
+  // 5. Layer Heatmap (leaflet.heat)
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+
+    if (heatLayerRef.current) {
+      map.removeLayer(heatLayerRef.current)
+      heatLayerRef.current = null
+    }
+
+    if (!showHeatmap || !heatReady || typeof L.heatLayer !== 'function') return
+
+    const predByZone = new Map()
+    for (const p of predictions) {
+      if (Number(p.horizon) === Number(horizon)) predByZone.set(p.zone_id, p)
+    }
+
+    const heatPoints = []
+    for (const z of zones) {
+      const pred = predByZone.get(z.zone_id)
+      if (!pred) continue
+      const intensity = Math.max(0.15, Number(pred.prob_calibrated))
+      heatPoints.push([Number(z.lat), Number(z.lon), intensity])
+    }
+
+    if (heatPoints.length > 0) {
+      heatLayerRef.current = L.heatLayer(heatPoints, {
+        radius: 34,
+        blur: 24,
+        maxZoom: 9,
+        max: 1.0,
+        gradient: {
+          0.25: '#22c55e',
+          0.5: '#eab308',
+          0.75: '#f97316',
+          1.0: '#ef4444',
+        },
+      }).addTo(map)
+    }
+  }, [showHeatmap, heatReady, zones, predictions, horizon])
+
+  // 6. Layer Titik Panas Aktif 24 Jam NASA FIRMS (Kotak Piksel 375m x 375m + Marker)
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map) return
+
+    if (hotspotLayerRef.current) {
+      map.removeLayer(hotspotLayerRef.current)
+      hotspotLayerRef.current = null
+    }
+
+    if (!showHotspots || !activeHotspots || activeHotspots.length === 0) return
+
+    const group = L.layerGroup()
+
+    if (zoomLevel >= 8) {
+      const features = activeHotspots
+        .filter((h) => h.pixel_geojson)
+        .map((h) => ({
+          type: 'Feature',
+          geometry: h.pixel_geojson,
+          properties: h,
+        }))
+
+      L.geoJSON(features, {
+        style: {
+          fillColor: '#ef4444',
+          fillOpacity: 0.78,
+          color: '#fef08a',
+          weight: 1.2,
+        },
+        onEachFeature: (feat, fLayer) => {
+          const h = feat.properties
+          fLayer.bindTooltip(
+            `<div style="font-size:11px">
+              <strong>Piksel Api VIIRS 375m</strong><br/>
+              Confidence: ${String(h.confidence).toUpperCase()}<br/>
+              FRP: ${h.frp ?? '—'} MW<br/>
+              Waktu: ${h.acq_datetime}
+            </div>`
+          )
+        },
+      }).addTo(group)
+    } else {
+      for (const h of activeHotspots) {
+        L.circleMarker([Number(h.lat), Number(h.lon)], {
+          radius: 4.5,
+          fillColor: '#ef4444',
+          color: '#fef08a',
+          weight: 1,
+          fillOpacity: 0.9,
+        })
+          .bindTooltip(
+            `Titik Panas VIIRS (${String(h.confidence).toUpperCase()}) • FRP ${h.frp ?? '—'} MW`
+          )
+          .addTo(group)
+      }
+    }
+
+    group.addTo(map)
+    hotspotLayerRef.current = group
+  }, [showHotspots, activeHotspots, zoomLevel])
+
+  // 7. Navigasi kamera saat pengguna memilih dari SearchBar atau Panel Detail
+  useEffect(() => {
+    const map = mapRef.current
+    if (!map || !flyTarget) return
+    map.flyTo([flyTarget.lat, flyTarget.lon], flyTarget.zoom || 9, { duration: 0.85 })
+  }, [flyTarget])
+
+  return (
+    <div className="relative h-full w-full">
+      <div ref={containerRef} className="h-full w-full" />
+
+      {/* Indikator Level Zoom Detail di Kiri Bawah (di atas tombol +/-) */}
+      <div className="pointer-events-none fixed bottom-24 left-3 z-[1050] rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-300 shadow-lg backdrop-blur-md">
+        {zoomLevel >= 7 ? (
+          <span className="font-medium text-orange-300">
+            Mode Detail Kecamatan Aktif (Zoom {zoomLevel})
+          </span>
+        ) : (
+          <span>Zoom-in (level ≥ 7) untuk poligon &amp; nama kecamatan</span>
+        )}
+      </div>
+    </div>
+  )
+}
