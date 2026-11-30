@@ -1,0 +1,10 @@
+requests
+pandas
+numpy
+joblib
+scikit-learn
+lightgbm
+geopandas
+shapely
+supabase
+python-dotenv
