@@ -1,0 +1,15 @@
+# Kunci rahasia & environment lokal
+.env
+.venv/
+__pycache__/
+*.pyc
+
+# Data mentah & dataset training berukuran besar
+data/raw/
+data/processed/firms_clean_2013_2025.parquet
+data/processed/dataset/
+data/processed/zones_checkpoint.json
+
+# File sistem & editor
+.DS_Store
+Thumbs.db

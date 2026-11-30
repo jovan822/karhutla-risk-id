@@ -1,0 +1,278 @@
+{
+  "evaluation_dataset": "Test Set 2024-2025 (106,726 rows, natural imbalanced 12.57% positive)",
+  "calibration_method": "IsotonicRegression fitted on Validation Set 2023",
+  "active_winner": {
+    "model_name": "LightGBM",
+    "scenario": "Plan B (Ablation + Spatial Density)",
+    "accuracy": 0.8619,
+    "f1_score": 0.4759,
+    "recall": 0.4991,
+    "decision_threshold": 0.35
+  },
+  "models": [
+    {
+      "model_name": "LightGBM",
+      "scenario": "Plan A (Pure Meteorology)",
+      "features_used": [
+        "temp_max_c",
+        "humidity_min_pct",
+        "wind_speed_max_ms",
+        "rain_mm",
+        "vpd_kpa",
+        "rain_7d_mm",
+        "dry_streak_days",
+        "month_sin",
+        "month_cos"
+      ],
+      "decision_threshold": 0.35,
+      "accuracy": 0.847,
+      "precision": 0.3834,
+      "recall": 0.3584,
+      "f1_score": 0.3705,
+      "roc_auc": 0.7487,
+      "pr_auc": 0.3299,
+      "brier_score": 0.0997,
+      "false_positive_rate": 0.0828,
+      "confusion_matrix": {
+        "tn": 85587,
+        "fp": 7728,
+        "fn": 8605,
+        "tp": 4806
+      },
+      "feature_importance_pct": {
+        "wind_speed_max_ms": 19.24,
+        "temp_max_c": 16.17,
+        "rain_7d_mm": 14.33,
+        "humidity_min_pct": 12.76,
+        "rain_mm": 10.2,
+        "vpd_kpa": 9.48,
+        "month_sin": 6.28,
+        "month_cos": 6.08,
+        "dry_streak_days": 5.45
+      },
+      "is_active": false
+    },
+    {
+      "model_name": "Random Forest",
+      "scenario": "Plan A (Pure Meteorology)",
+      "features_used": [
+        "temp_max_c",
+        "humidity_min_pct",
+        "wind_speed_max_ms",
+        "rain_mm",
+        "vpd_kpa",
+        "rain_7d_mm",
+        "dry_streak_days",
+        "month_sin",
+        "month_cos"
+      ],
+      "decision_threshold": 0.35,
+      "accuracy": 0.8427,
+      "precision": 0.3719,
+      "recall": 0.3655,
+      "f1_score": 0.3687,
+      "roc_auc": 0.746,
+      "pr_auc": 0.3272,
+      "brier_score": 0.1,
+      "false_positive_rate": 0.0887,
+      "confusion_matrix": {
+        "tn": 85037,
+        "fp": 8278,
+        "fn": 8509,
+        "tp": 4902
+      },
+      "feature_importance_pct": {
+        "rain_7d_mm": 23.75,
+        "rain_mm": 15.92,
+        "vpd_kpa": 13.5,
+        "humidity_min_pct": 10.27,
+        "dry_streak_days": 9.25,
+        "wind_speed_max_ms": 9.0,
+        "temp_max_c": 8.28,
+        "month_sin": 7.43,
+        "month_cos": 2.61
+      },
+      "is_active": false
+    },
+    {
+      "model_name": "Logistic Regression",
+      "scenario": "Plan A (Pure Meteorology)",
+      "features_used": [
+        "temp_max_c",
+        "humidity_min_pct",
+        "wind_speed_max_ms",
+        "rain_mm",
+        "vpd_kpa",
+        "rain_7d_mm",
+        "dry_streak_days",
+        "month_sin",
+        "month_cos"
+      ],
+      "decision_threshold": 0.35,
+      "accuracy": 0.8431,
+      "precision": 0.3603,
+      "recall": 0.3209,
+      "f1_score": 0.3394,
+      "roc_auc": 0.7271,
+      "pr_auc": 0.3051,
+      "brier_score": 0.1023,
+      "false_positive_rate": 0.0819,
+      "confusion_matrix": {
+        "tn": 85674,
+        "fp": 7641,
+        "fn": 9108,
+        "tp": 4303
+      },
+      "feature_importance_pct": {
+        "humidity_min_pct": 24.17,
+        "vpd_kpa": 19.93,
+        "rain_7d_mm": 14.1,
+        "temp_max_c": 13.68,
+        "dry_streak_days": 8.53,
+        "month_sin": 8.17,
+        "wind_speed_max_ms": 4.17,
+        "rain_mm": 3.98,
+        "month_cos": 3.28
+      },
+      "is_active": false
+    },
+    {
+      "model_name": "LightGBM",
+      "scenario": "Plan B (Ablation + Spatial Density)",
+      "features_used": [
+        "temp_max_c",
+        "humidity_min_pct",
+        "wind_speed_max_ms",
+        "rain_mm",
+        "vpd_kpa",
+        "rain_7d_mm",
+        "dry_streak_days",
+        "month_sin",
+        "month_cos",
+        "hist_fire_density",
+        "area_km2"
+      ],
+      "decision_threshold": 0.35,
+      "accuracy": 0.8619,
+      "precision": 0.4548,
+      "recall": 0.4991,
+      "f1_score": 0.4759,
+      "roc_auc": 0.8487,
+      "pr_auc": 0.4625,
+      "brier_score": 0.0872,
+      "false_positive_rate": 0.086,
+      "confusion_matrix": {
+        "tn": 85289,
+        "fp": 8026,
+        "fn": 6717,
+        "tp": 6694
+      },
+      "feature_importance_pct": {
+        "area_km2": 21.99,
+        "hist_fire_density": 20.9,
+        "wind_speed_max_ms": 10.15,
+        "rain_7d_mm": 8.87,
+        "temp_max_c": 7.41,
+        "month_sin": 6.84,
+        "humidity_min_pct": 5.97,
+        "rain_mm": 5.53,
+        "month_cos": 4.93,
+        "vpd_kpa": 4.75,
+        "dry_streak_days": 2.67
+      },
+      "is_active": true
+    },
+    {
+      "model_name": "Random Forest",
+      "scenario": "Plan B (Ablation + Spatial Density)",
+      "features_used": [
+        "temp_max_c",
+        "humidity_min_pct",
+        "wind_speed_max_ms",
+        "rain_mm",
+        "vpd_kpa",
+        "rain_7d_mm",
+        "dry_streak_days",
+        "month_sin",
+        "month_cos",
+        "hist_fire_density",
+        "area_km2"
+      ],
+      "decision_threshold": 0.35,
+      "accuracy": 0.8539,
+      "precision": 0.4321,
+      "recall": 0.5186,
+      "f1_score": 0.4714,
+      "roc_auc": 0.8415,
+      "pr_auc": 0.4464,
+      "brier_score": 0.0888,
+      "false_positive_rate": 0.0979,
+      "confusion_matrix": {
+        "tn": 84175,
+        "fp": 9140,
+        "fn": 6456,
+        "tp": 6955
+      },
+      "feature_importance_pct": {
+        "hist_fire_density": 21.62,
+        "rain_7d_mm": 16.98,
+        "area_km2": 11.87,
+        "rain_mm": 10.99,
+        "vpd_kpa": 7.65,
+        "dry_streak_days": 6.46,
+        "humidity_min_pct": 6.37,
+        "month_sin": 5.92,
+        "wind_speed_max_ms": 5.18,
+        "temp_max_c": 5.01,
+        "month_cos": 1.93
+      },
+      "is_active": false
+    },
+    {
+      "model_name": "Logistic Regression",
+      "scenario": "Plan B (Ablation + Spatial Density)",
+      "features_used": [
+        "temp_max_c",
+        "humidity_min_pct",
+        "wind_speed_max_ms",
+        "rain_mm",
+        "vpd_kpa",
+        "rain_7d_mm",
+        "dry_streak_days",
+        "month_sin",
+        "month_cos",
+        "hist_fire_density",
+        "area_km2"
+      ],
+      "decision_threshold": 0.35,
+      "accuracy": 0.8398,
+      "precision": 0.3657,
+      "recall": 0.3743,
+      "f1_score": 0.37,
+      "roc_auc": 0.7545,
+      "pr_auc": 0.3212,
+      "brier_score": 0.1016,
+      "false_positive_rate": 0.0933,
+      "confusion_matrix": {
+        "tn": 84609,
+        "fp": 8706,
+        "fn": 8391,
+        "tp": 5020
+      },
+      "feature_importance_pct": {
+        "humidity_min_pct": 19.85,
+        "hist_fire_density": 16.59,
+        "vpd_kpa": 14.4,
+        "rain_7d_mm": 13.24,
+        "temp_max_c": 7.64,
+        "month_sin": 7.02,
+        "dry_streak_days": 6.76,
+        "area_km2": 5.26,
+        "rain_mm": 3.6,
+        "wind_speed_max_ms": 3.06,
+        "month_cos": 2.58
+      },
+      "is_active": false
+    }
+  ]
+}

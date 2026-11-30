@@ -1,0 +1,39 @@
+province_id,name,is_urban_masked,centroid_lat,centroid_lon
+11,Aceh,False,4.22448,96.91089
+51,Bali,False,-8.36968,115.13211
+36,Banten,False,-6.45646,106.10928
+17,Bengkulu,False,-3.53307,102.33715
+34,DI Yogyakarta,False,-7.89503,110.44538
+31,DKI Jakarta,True,-6.20033,106.83448
+75,Gorontalo,False,0.68685,122.37615
+15,Jambi,False,-1.69942,102.72375
+32,Jawa Barat,False,-6.92019,107.60303
+33,Jawa Tengah,False,-7.25939,110.20074
+35,Jawa Timur,False,-7.72007,112.73345
+61,Kalimantan Barat,False,-0.08665,111.12096
+63,Kalimantan Selatan,False,-2.99329,115.43956
+62,Kalimantan Tengah,False,-1.60231,113.41767
+64,Kalimantan Timur,False,0.46004,116.47045
+65,Kalimantan Utara,False,2.88886,116.21631
+19,Kepulauan Bangka Belitung,False,-2.44846,106.55274
+21,Kepulauan Riau,False,1.48113,105.40319
+18,Lampung,False,-4.91796,105.02284
+81,Maluku,False,-4.72979,129.83741
+82,Maluku Utara,False,0.21039,127.53991
+52,Nusa Tenggara Barat,False,-8.60666,117.50745
+53,Nusa Tenggara Timur,False,-9.26011,122.18068
+91,Papua,False,-2.62178,138.52112
+92,Papua Barat,False,-2.4723,133.5606
+96,Papua Barat Daya,False,-1.10443,131.69591
+95,Papua Pegunungan,False,-4.26691,139.43934
+93,Papua Selatan,False,-6.65488,139.52572
+94,Papua Tengah,False,-3.88244,136.5405
+14,Riau,False,0.50988,101.80817
+76,Sulawesi Barat,False,-2.46171,119.34401
+73,Sulawesi Selatan,False,-3.7323,120.16114
+72,Sulawesi Tengah,False,-1.00391,121.20228
+74,Sulawesi Tenggara,False,-4.1261,122.07191
+71,Sulawesi Utara,False,1.26205,124.52309
+13,Sumatera Barat,False,-0.85175,100.46672
+16,Sumatera Selatan,False,-3.21744,104.17038
+12,Sumatera Utara,False,2.19081,99.05331
