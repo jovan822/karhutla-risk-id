@@ -1,0 +1,440 @@
+[
+  {
+    "scenario": "Plan A (Pure Meteorology)",
+    "model_name": "LightGBM",
+    "cv_strategy": "TimeSeriesSplit(k=5)",
+    "tuning_method": "RandomizedSearchCV(n_iter=8, refit='roc_auc')",
+    "best_params": {
+      "subsample": 0.8,
+      "num_leaves": 31,
+      "n_estimators": 600,
+      "min_child_samples": 20,
+      "max_depth": 12,
+      "learning_rate": 0.03,
+      "colsample_bytree": 1.0
+    },
+    "cv_summary": {
+      "accuracy_mean": 0.756,
+      "accuracy_std": 0.0223,
+      "precision_mean": 0.6016,
+      "precision_std": 0.1161,
+      "recall_mean": 0.6494,
+      "recall_std": 0.0951,
+      "f1_mean": 0.6242,
+      "f1_std": 0.1062,
+      "roc_auc_mean": 0.8016,
+      "roc_auc_std": 0.0476,
+      "pr_auc_mean": 0.6803,
+      "pr_auc_std": 0.133
+    },
+    "cv_per_fold": [
+      {
+        "fold": 1,
+        "accuracy": 0.7779,
+        "precision": 0.7717,
+        "recall": 0.779,
+        "f1_score": 0.7754,
+        "roc_auc": 0.8583,
+        "pr_auc": 0.8584
+      },
+      {
+        "fold": 2,
+        "accuracy": 0.744,
+        "precision": 0.5034,
+        "recall": 0.5844,
+        "f1_score": 0.5409,
+        "roc_auc": 0.77,
+        "pr_auc": 0.5697
+      },
+      {
+        "fold": 3,
+        "accuracy": 0.7748,
+        "precision": 0.6473,
+        "recall": 0.6743,
+        "f1_score": 0.6605,
+        "roc_auc": 0.8277,
+        "pr_auc": 0.733
+      },
+      {
+        "fold": 4,
+        "accuracy": 0.7651,
+        "precision": 0.6424,
+        "recall": 0.7036,
+        "f1_score": 0.6716,
+        "roc_auc": 0.8265,
+        "pr_auc": 0.7515
+      },
+      {
+        "fold": 5,
+        "accuracy": 0.7181,
+        "precision": 0.4433,
+        "recall": 0.5057,
+        "f1_score": 0.4725,
+        "roc_auc": 0.7254,
+        "pr_auc": 0.4889
+      }
+    ]
+  },
+  {
+    "scenario": "Plan A (Pure Meteorology)",
+    "model_name": "Random Forest",
+    "cv_strategy": "TimeSeriesSplit(k=5)",
+    "tuning_method": "RandomizedSearchCV(n_iter=4, refit='roc_auc')",
+    "best_params": {
+      "n_estimators": 160,
+      "min_samples_leaf": 3,
+      "max_features": "sqrt",
+      "max_depth": 16
+    },
+    "cv_summary": {
+      "accuracy_mean": 0.7581,
+      "accuracy_std": 0.0205,
+      "precision_mean": 0.6079,
+      "precision_std": 0.1165,
+      "recall_mean": 0.63,
+      "recall_std": 0.1009,
+      "f1_mean": 0.6185,
+      "f1_std": 0.1086,
+      "roc_auc_mean": 0.7986,
+      "roc_auc_std": 0.0487,
+      "pr_auc_mean": 0.676,
+      "pr_auc_std": 0.1332
+    },
+    "cv_per_fold": [
+      {
+        "fold": 1,
+        "accuracy": 0.7776,
+        "precision": 0.7759,
+        "recall": 0.7706,
+        "f1_score": 0.7732,
+        "roc_auc": 0.8576,
+        "pr_auc": 0.8574
+      },
+      {
+        "fold": 2,
+        "accuracy": 0.7456,
+        "precision": 0.5063,
+        "recall": 0.5693,
+        "f1_score": 0.536,
+        "roc_auc": 0.7666,
+        "pr_auc": 0.5641
+      },
+      {
+        "fold": 3,
+        "accuracy": 0.7753,
+        "precision": 0.6542,
+        "recall": 0.6543,
+        "f1_score": 0.6543,
+        "roc_auc": 0.8245,
+        "pr_auc": 0.7269
+      },
+      {
+        "fold": 4,
+        "accuracy": 0.768,
+        "precision": 0.6537,
+        "recall": 0.6816,
+        "f1_score": 0.6673,
+        "roc_auc": 0.8235,
+        "pr_auc": 0.745
+      },
+      {
+        "fold": 5,
+        "accuracy": 0.7239,
+        "precision": 0.4497,
+        "recall": 0.4743,
+        "f1_score": 0.4617,
+        "roc_auc": 0.7208,
+        "pr_auc": 0.4866
+      }
+    ]
+  },
+  {
+    "scenario": "Plan A (Pure Meteorology)",
+    "model_name": "Logistic Regression",
+    "cv_strategy": "TimeSeriesSplit(k=5)",
+    "tuning_method": "RandomizedSearchCV(n_iter=5, refit='roc_auc')",
+    "best_params": {
+      "clf__C": 5.0
+    },
+    "cv_summary": {
+      "accuracy_mean": 0.7224,
+      "accuracy_std": 0.026,
+      "precision_mean": 0.5465,
+      "precision_std": 0.1088,
+      "recall_mean": 0.7022,
+      "recall_std": 0.0879,
+      "f1_mean": 0.6137,
+      "f1_std": 0.1025,
+      "roc_auc_mean": 0.7814,
+      "roc_auc_std": 0.0506,
+      "pr_auc_mean": 0.6464,
+      "pr_auc_std": 0.1318
+    },
+    "cv_per_fold": [
+      {
+        "fold": 1,
+        "accuracy": 0.7539,
+        "precision": 0.7107,
+        "recall": 0.8429,
+        "f1_score": 0.7712,
+        "roc_auc": 0.8471,
+        "pr_auc": 0.8335
+      },
+      {
+        "fold": 2,
+        "accuracy": 0.7079,
+        "precision": 0.4541,
+        "recall": 0.6526,
+        "f1_score": 0.5356,
+        "roc_auc": 0.7555,
+        "pr_auc": 0.5411
+      },
+      {
+        "fold": 3,
+        "accuracy": 0.7395,
+        "precision": 0.5802,
+        "recall": 0.7166,
+        "f1_score": 0.6412,
+        "roc_auc": 0.8037,
+        "pr_auc": 0.6798
+      },
+      {
+        "fold": 4,
+        "accuracy": 0.7309,
+        "precision": 0.586,
+        "recall": 0.7223,
+        "f1_score": 0.647,
+        "roc_auc": 0.8021,
+        "pr_auc": 0.7173
+      },
+      {
+        "fold": 5,
+        "accuracy": 0.6798,
+        "precision": 0.4015,
+        "recall": 0.5765,
+        "f1_score": 0.4733,
+        "roc_auc": 0.6984,
+        "pr_auc": 0.4603
+      }
+    ]
+  },
+  {
+    "scenario": "Plan B (Ablation + Spatial Density)",
+    "model_name": "LightGBM",
+    "cv_strategy": "TimeSeriesSplit(k=5)",
+    "tuning_method": "RandomizedSearchCV(n_iter=8, refit='roc_auc')",
+    "best_params": {
+      "subsample": 0.85,
+      "num_leaves": 63,
+      "n_estimators": 300,
+      "min_child_samples": 80,
+      "max_depth": 12,
+      "learning_rate": 0.05,
+      "colsample_bytree": 0.75
+    },
+    "cv_summary": {
+      "accuracy_mean": 0.8292,
+      "accuracy_std": 0.018,
+      "precision_mean": 0.7043,
+      "precision_std": 0.0923,
+      "recall_mean": 0.779,
+      "recall_std": 0.06,
+      "f1_mean": 0.7391,
+      "f1_std": 0.0771,
+      "roc_auc_mean": 0.8955,
+      "roc_auc_std": 0.0274,
+      "pr_auc_mean": 0.8263,
+      "pr_auc_std": 0.0828
+    },
+    "cv_per_fold": [
+      {
+        "fold": 1,
+        "accuracy": 0.8516,
+        "precision": 0.8454,
+        "recall": 0.8546,
+        "f1_score": 0.85,
+        "roc_auc": 0.93,
+        "pr_auc": 0.9353
+      },
+      {
+        "fold": 2,
+        "accuracy": 0.8136,
+        "precision": 0.6148,
+        "recall": 0.7437,
+        "f1_score": 0.6732,
+        "roc_auc": 0.8817,
+        "pr_auc": 0.7577
+      },
+      {
+        "fold": 3,
+        "accuracy": 0.838,
+        "precision": 0.7275,
+        "recall": 0.8016,
+        "f1_score": 0.7628,
+        "roc_auc": 0.9003,
+        "pr_auc": 0.8548
+      },
+      {
+        "fold": 4,
+        "accuracy": 0.8397,
+        "precision": 0.7421,
+        "recall": 0.8131,
+        "f1_score": 0.776,
+        "roc_auc": 0.9146,
+        "pr_auc": 0.877
+      },
+      {
+        "fold": 5,
+        "accuracy": 0.803,
+        "precision": 0.5915,
+        "recall": 0.6821,
+        "f1_score": 0.6336,
+        "roc_auc": 0.8509,
+        "pr_auc": 0.7068
+      }
+    ]
+  },
+  {
+    "scenario": "Plan B (Ablation + Spatial Density)",
+    "model_name": "Random Forest",
+    "cv_strategy": "TimeSeriesSplit(k=5)",
+    "tuning_method": "RandomizedSearchCV(n_iter=4, refit='roc_auc')",
+    "best_params": {
+      "n_estimators": 160,
+      "min_samples_leaf": 5,
+      "max_features": 0.7,
+      "max_depth": 20
+    },
+    "cv_summary": {
+      "accuracy_mean": 0.8289,
+      "accuracy_std": 0.0167,
+      "precision_mean": 0.7103,
+      "precision_std": 0.0925,
+      "recall_mean": 0.7619,
+      "recall_std": 0.0617,
+      "f1_mean": 0.7346,
+      "f1_std": 0.0772,
+      "roc_auc_mean": 0.8915,
+      "roc_auc_std": 0.0274,
+      "pr_auc_mean": 0.8158,
+      "pr_auc_std": 0.0857
+    },
+    "cv_per_fold": [
+      {
+        "fold": 1,
+        "accuracy": 0.8479,
+        "precision": 0.8492,
+        "recall": 0.8401,
+        "f1_score": 0.8446,
+        "roc_auc": 0.9256,
+        "pr_auc": 0.9298
+      },
+      {
+        "fold": 2,
+        "accuracy": 0.8134,
+        "precision": 0.6169,
+        "recall": 0.7307,
+        "f1_score": 0.669,
+        "roc_auc": 0.873,
+        "pr_auc": 0.7361
+      },
+      {
+        "fold": 3,
+        "accuracy": 0.8371,
+        "precision": 0.7343,
+        "recall": 0.7814,
+        "f1_score": 0.7571,
+        "roc_auc": 0.8988,
+        "pr_auc": 0.8453
+      },
+      {
+        "fold": 4,
+        "accuracy": 0.8411,
+        "precision": 0.7525,
+        "recall": 0.797,
+        "f1_score": 0.7741,
+        "roc_auc": 0.9111,
+        "pr_auc": 0.8689
+      },
+      {
+        "fold": 5,
+        "accuracy": 0.8048,
+        "precision": 0.5988,
+        "recall": 0.6602,
+        "f1_score": 0.628,
+        "roc_auc": 0.8489,
+        "pr_auc": 0.6989
+      }
+    ]
+  },
+  {
+    "scenario": "Plan B (Ablation + Spatial Density)",
+    "model_name": "Logistic Regression",
+    "cv_strategy": "TimeSeriesSplit(k=5)",
+    "tuning_method": "RandomizedSearchCV(n_iter=5, refit='roc_auc')",
+    "best_params": {
+      "clf__C": 5.0
+    },
+    "cv_summary": {
+      "accuracy_mean": 0.7559,
+      "accuracy_std": 0.0231,
+      "precision_mean": 0.5903,
+      "precision_std": 0.104,
+      "recall_mean": 0.7262,
+      "recall_std": 0.0807,
+      "f1_mean": 0.6505,
+      "f1_std": 0.0955,
+      "roc_auc_mean": 0.8173,
+      "roc_auc_std": 0.0436,
+      "pr_auc_mean": 0.6947,
+      "pr_auc_std": 0.1185
+    },
+    "cv_per_fold": [
+      {
+        "fold": 1,
+        "accuracy": 0.7862,
+        "precision": 0.7481,
+        "recall": 0.8525,
+        "f1_score": 0.7969,
+        "roc_auc": 0.8742,
+        "pr_auc": 0.8648
+      },
+      {
+        "fold": 2,
+        "accuracy": 0.7427,
+        "precision": 0.5011,
+        "recall": 0.6809,
+        "f1_score": 0.5773,
+        "roc_auc": 0.7933,
+        "pr_auc": 0.5979
+      },
+      {
+        "fold": 3,
+        "accuracy": 0.7684,
+        "precision": 0.6206,
+        "recall": 0.7393,
+        "f1_score": 0.6748,
+        "roc_auc": 0.8381,
+        "pr_auc": 0.7305
+      },
+      {
+        "fold": 4,
+        "accuracy": 0.7633,
+        "precision": 0.6286,
+        "recall": 0.7498,
+        "f1_score": 0.6838,
+        "roc_auc": 0.8341,
+        "pr_auc": 0.7513
+      },
+      {
+        "fold": 5,
+        "accuracy": 0.7189,
+        "precision": 0.4531,
+        "recall": 0.6087,
+        "f1_score": 0.5195,
+        "roc_auc": 0.7468,
+        "pr_auc": 0.5291
+      }
+    ]
+  }
+]
