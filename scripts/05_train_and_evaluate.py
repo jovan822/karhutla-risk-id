@@ -5,6 +5,7 @@ import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin, clone
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
@@ -19,17 +20,27 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import RandomizedSearchCV, StratifiedKFold, TimeSeriesSplit
+from sklearn.model_selection import RandomizedSearchCV, TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 DATA_DIR = Path("data/processed/dataset")
 MODELS_DIR = Path("models")
-
-# Pengaturan Cross-Validation (k=5)
 N_SPLITS = 5
-# Pilih "timeseries" (direkomendasikan untuk data cuaca/waktu) atau "stratified"
-CV_STRATEGY = "timeseries"
+
+DATE_COL_CANDIDATES = ("date", "acq_date", "obs_date", "timestamp", "tanggal")
+ZONE_COL_CANDIDATES = (
+    "zone_id",
+    "adm4_code",
+    "adm4",
+    "kecamatan_id",
+    "kecamatan",
+    "region_id",
+    "location_id",
+    "id_zona",
+    "kode_adm4",
+    "station_id",
+)
 
 PLAN_A_FEATURES = [
     "temp_max_c",
@@ -58,18 +69,113 @@ SCORING_METRICS = {
 }
 
 
-def sort_chronologically(df: pd.DataFrame) -> pd.DataFrame:
-    """Urutkan data secara kronologis agar TimeSeriesSplit bebas data leakage."""
-    for col in ("date", "acq_date", "obs_date", "timestamp"):
+class FoldFireDensityTransformer(BaseEstimator, TransformerMixin):
+    """
+    Menghitung ulang hist_fire_density HANYA dari data latih di dalam setiap fold CV
+    agar tidak ada kebocoran informasi masa depan dari periode 2013-2022 ke fold awal.
+    """
+
+    def __init__(
+        self,
+        feature_cols: list,
+        zone_col: str = "__zone_key__",
+        area_col: str = "area_km2",
+        density_col: str = "hist_fire_density",
+    ):
+        self.feature_cols = feature_cols
+        self.zone_col = zone_col
+        self.area_col = area_col
+        self.density_col = density_col
+
+    def fit(self, X: pd.DataFrame, y):
+        y_arr = np.asarray(y, dtype=float)
+        area_arr = np.maximum(np.nan_to_num(X[self.area_col].to_numpy(dtype=float), nan=1.0), 1.0)
+
+        tmp = pd.DataFrame({
+            "zone": X[self.zone_col].values,
+            "area": area_arr,
+            "y": y_arr,
+        })
+        stats = tmp.groupby("zone", sort=False).agg(
+            fire_rate=("y", "mean"),
+            area_km2=("area", "first"),
+        )
+        # Densitas tahunan (hari kebakaran per tahun per km2) agar skala stabil lintas ukuran fold
+        stats["density"] = (stats["fire_rate"] * 365.25) / np.maximum(stats["area_km2"], 1.0)
+        self.zone_density_map_ = stats["density"].to_dict()
+        self.global_density_ = float((y_arr.mean() * 365.25) / max(float(area_arr.mean()), 1.0))
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        X_out = X[self.feature_cols].copy()
+        mapped = X[self.zone_col].map(self.zone_density_map_).fillna(self.global_density_)
+        X_out[self.density_col] = mapped.to_numpy(dtype=float)
+        return X_out
+
+
+def detect_column(df: pd.DataFrame, candidates: tuple[str, ...]) -> str | None:
+    for col in candidates:
         if col in df.columns:
-            return df.sort_values(col).reset_index(drop=True)
-    return df.reset_index(drop=True)
+            return col
+    return None
 
 
-def build_cv_splitter():
-    if CV_STRATEGY == "stratified":
-        return StratifiedKFold(n_splits=N_SPLITS, shuffle=True, random_state=42), f"StratifiedKFold(k={N_SPLITS})"
-    return TimeSeriesSplit(n_splits=N_SPLITS), f"TimeSeriesSplit(k={N_SPLITS})"
+def prepare_sorted_train(train_df: pd.DataFrame) -> tuple[pd.DataFrame, str, str]:
+    """Deteksi kolom tanggal & zona, lalu urutkan data train secara kronologis."""
+    date_col = detect_column(train_df, DATE_COL_CANDIDATES)
+    if date_col is None:
+        raise ValueError(
+            f"Kolom tanggal tidak ditemukan di train_df. Kolom tersedia: {train_df.columns.tolist()}. "
+            f"Tambahkan nama kolom tanggal ke DATE_COL_CANDIDATES."
+        )
+
+    zone_col = detect_column(train_df, ZONE_COL_CANDIDATES)
+    if zone_col is None:
+        zone_col = "area_km2"
+        print(
+            "[INFO] Kolom ID zona eksplisit tidak ditemukan; menggunakan 'area_km2' "
+            "sebagai kunci zona untuk perhitungan hist_fire_density per-fold."
+        )
+    else:
+        print(f"[INFO] Kolom temporal: '{date_col}' | Kolom identitas zona: '{zone_col}'")
+
+    sorted_df = train_df.copy()
+    sorted_df["__norm_date__"] = pd.to_datetime(sorted_df[date_col]).dt.normalize()
+    sorted_df = sorted_df.sort_values(["__norm_date__", zone_col]).reset_index(drop=True)
+    return sorted_df, date_col, zone_col
+
+
+def build_unique_date_splits(
+    norm_dates: np.ndarray, n_splits: int = N_SPLITS
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], list[dict]]:
+    """
+    TimeSeriesSplit berbasis tanggal unik: seluruh zona pada tanggal yang sama
+    dijamin berada di fold yang sama (tidak ada tanggal yang terbelah).
+    """
+    unique_dates = np.sort(np.unique(norm_dates))
+    tscv = TimeSeriesSplit(n_splits=n_splits)
+
+    splits = []
+    fold_ranges = []
+    for fold_idx, (train_d_idx, val_d_idx) in enumerate(tscv.split(unique_dates), start=1):
+        train_dates = unique_dates[train_d_idx]
+        val_dates = unique_dates[val_d_idx]
+
+        train_idx = np.flatnonzero(np.isin(norm_dates, train_dates))
+        val_idx = np.flatnonzero(np.isin(norm_dates, val_dates))
+        splits.append((train_idx, val_idx))
+
+        fold_ranges.append({
+            "fold": fold_idx,
+            "train_start": pd.Timestamp(train_dates[0]).strftime("%Y-%m-%d"),
+            "train_end": pd.Timestamp(train_dates[-1]).strftime("%Y-%m-%d"),
+            "val_start": pd.Timestamp(val_dates[0]).strftime("%Y-%m-%d"),
+            "val_end": pd.Timestamp(val_dates[-1]).strftime("%Y-%m-%d"),
+            "train_rows": int(len(train_idx)),
+            "val_rows": int(len(val_idx)),
+        })
+
+    return splits, fold_ranges
 
 
 def build_candidate_specs():
@@ -98,7 +204,7 @@ def build_candidate_specs():
         "Random Forest": {
             "estimator": RandomForestClassifier(
                 class_weight="balanced",
-                max_samples=0.6,  # Mempercepat training pada >500rb baris tanpa mengorbankan akurasi
+                max_samples=0.6,
                 random_state=42,
                 n_jobs=-1,
             ),
@@ -120,6 +226,23 @@ def build_candidate_specs():
             },
             "n_iter": 5,
         },
+    }
+
+
+def prefix_param_grid(param_dist: dict, prefix: str) -> dict:
+    return {f"{prefix}{k}": v for k, v in param_dist.items()} if prefix else param_dist
+
+
+def strip_param_prefix(params: dict, prefix: str) -> dict:
+    if not prefix:
+        return params
+    return {(k[len(prefix):] if k.startswith(prefix) else k): v for k, v in params.items()}
+
+
+def clean_params(params: dict) -> dict:
+    return {
+        k: (int(v) if isinstance(v, np.integer) else float(v) if isinstance(v, np.floating) else v)
+        for k, v in params.items()
     }
 
 
@@ -155,66 +278,91 @@ def find_best_threshold(y_val: np.ndarray, val_probs: np.ndarray) -> float:
     return best_t
 
 
-def clean_params(params: dict) -> dict:
+def compute_classification_metrics(y_true: np.ndarray, probs: np.ndarray, threshold: float) -> dict:
+    preds = (probs >= threshold).astype(int)
+    tn, fp, fn, tp = confusion_matrix(y_true, preds).ravel()
+    fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
     return {
-        k: (int(v) if isinstance(v, np.integer) else float(v) if isinstance(v, np.floating) else v)
-        for k, v in params.items()
+        "accuracy": round(float(accuracy_score(y_true, preds)), 4),
+        "precision": round(float(precision_score(y_true, preds, zero_division=0)), 4),
+        "recall": round(float(recall_score(y_true, preds, zero_division=0)), 4),
+        "f1_score": round(float(f1_score(y_true, preds, zero_division=0)), 4),
+        "roc_auc": round(float(roc_auc_score(y_true, probs)), 4),
+        "pr_auc": round(float(average_precision_score(y_true, probs)), 4),
+        "brier_score": round(float(brier_score_loss(y_true, probs)), 4),
+        "false_positive_rate": round(float(fpr), 4),
+        "confusion_matrix": {"tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp)},
     }
 
 
-def extract_cv_breakdown(search: RandomizedSearchCV, n_splits: int) -> tuple[list, dict]:
+def extract_cv_breakdown(cv_res: dict, best_idx: int, n_splits: int) -> tuple[list, dict]:
     """Mengambil skor per-fold (Fold 1..k) serta Mean & Std untuk kandidat terbaik."""
-    cv_res = search.cv_results_
-    idx = search.best_index_
-
     per_fold = []
     for f in range(n_splits):
         per_fold.append({
             "fold": f + 1,
-            "accuracy": round(float(cv_res[f"split{f}_test_accuracy"][idx]), 4),
-            "precision": round(float(cv_res[f"split{f}_test_precision"][idx]), 4),
-            "recall": round(float(cv_res[f"split{f}_test_recall"][idx]), 4),
-            "f1_score": round(float(cv_res[f"split{f}_test_f1"][idx]), 4),
-            "roc_auc": round(float(cv_res[f"split{f}_test_roc_auc"][idx]), 4),
-            "pr_auc": round(float(cv_res[f"split{f}_test_pr_auc"][idx]), 4),
+            "accuracy": round(float(cv_res[f"split{f}_test_accuracy"][best_idx]), 4),
+            "precision": round(float(cv_res[f"split{f}_test_precision"][best_idx]), 4),
+            "recall": round(float(cv_res[f"split{f}_test_recall"][best_idx]), 4),
+            "f1_score": round(float(cv_res[f"split{f}_test_f1"][best_idx]), 4),
+            "roc_auc": round(float(cv_res[f"split{f}_test_roc_auc"][best_idx]), 4),
+            "pr_auc": round(float(cv_res[f"split{f}_test_pr_auc"][best_idx]), 4),
         })
 
     summary = {
-        "accuracy_mean": round(float(cv_res["mean_test_accuracy"][idx]), 4),
-        "accuracy_std": round(float(cv_res["std_test_accuracy"][idx]), 4),
-        "precision_mean": round(float(cv_res["mean_test_precision"][idx]), 4),
-        "precision_std": round(float(cv_res["std_test_precision"][idx]), 4),
-        "recall_mean": round(float(cv_res["mean_test_recall"][idx]), 4),
-        "recall_std": round(float(cv_res["std_test_recall"][idx]), 4),
-        "f1_mean": round(float(cv_res["mean_test_f1"][idx]), 4),
-        "f1_std": round(float(cv_res["std_test_f1"][idx]), 4),
-        "roc_auc_mean": round(float(cv_res["mean_test_roc_auc"][idx]), 4),
-        "roc_auc_std": round(float(cv_res["std_test_roc_auc"][idx]), 4),
-        "pr_auc_mean": round(float(cv_res["mean_test_pr_auc"][idx]), 4),
-        "pr_auc_std": round(float(cv_res["std_test_pr_auc"][idx]), 4),
+        "accuracy_mean": round(float(cv_res["mean_test_accuracy"][best_idx]), 4),
+        "accuracy_std": round(float(cv_res["std_test_accuracy"][best_idx]), 4),
+        "precision_mean": round(float(cv_res["mean_test_precision"][best_idx]), 4),
+        "precision_std": round(float(cv_res["std_test_precision"][best_idx]), 4),
+        "recall_mean": round(float(cv_res["mean_test_recall"][best_idx]), 4),
+        "recall_std": round(float(cv_res["std_test_recall"][best_idx]), 4),
+        "f1_mean": round(float(cv_res["mean_test_f1"][best_idx]), 4),
+        "f1_std": round(float(cv_res["std_test_f1"][best_idx]), 4),
+        "roc_auc_mean": round(float(cv_res["mean_test_roc_auc"][best_idx]), 4),
+        "roc_auc_std": round(float(cv_res["std_test_roc_auc"][best_idx]), 4),
+        "pr_auc_mean": round(float(cv_res["mean_test_pr_auc"][best_idx]), 4),
+        "pr_auc_std": round(float(cv_res["std_test_pr_auc"][best_idx]), 4),
     }
     return per_fold, summary
 
 
-def evaluate_scenario(
+def train_and_validate_scenario(
     scenario_name: str,
     features: list,
-    train_df: pd.DataFrame,
+    train_sorted: pd.DataFrame,
     val_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    zone_col: str,
+    cv_splits: list,
+    fold_ranges: list,
 ):
-    cv_splitter, cv_label = build_cv_splitter()
+    """
+    Tahap Training, 5-Fold Unique-Date CV, Tuning, dan Validasi (2023).
+    CATATAN: test_df sengaja TIDAK diterima di fungsi ini agar seleksi model bebas test leakage.
+    """
+    uses_fold_density = "hist_fire_density" in features
+    cv_label = (
+        f"UniqueDateTimeSeriesSplit(k={N_SPLITS}) + Fold-Only hist_fire_density"
+        if uses_fold_density
+        else f"UniqueDateTimeSeriesSplit(k={N_SPLITS})"
+    )
 
     print(f"\n{'=' * 78}")
-    print(f"MENJALANKAN {scenario_name} ({len(features)} Fitur) | CV: {cv_label}")
+    print(f"MELATIH & VALIDASI {scenario_name} ({len(features)} Fitur)")
+    print(f"Strategi CV: {cv_label}")
     print(f"{'=' * 78}")
 
-    train_sorted = sort_chronologically(train_df)
-    X_train, y_train = train_sorted[features], train_sorted["fire"].values
-    X_val, y_val = val_df[features], val_df["fire"].values
-    X_test, y_test = test_df[features], test_df["fire"].values
+    X_train_prod = train_sorted[features].copy()
+    y_train = train_sorted["fire"].values
 
-    results = []
+    if uses_fold_density:
+        X_train_cv = X_train_prod.copy()
+        X_train_cv["__zone_key__"] = train_sorted[zone_col].values
+    else:
+        X_train_cv = X_train_prod
+
+    X_val = val_df[features]
+    y_val = val_df["fire"].values
+
     tuning_logs = []
     cv_rows_csv = []
     artifacts = {}
@@ -222,85 +370,65 @@ def evaluate_scenario(
     for model_name, spec in build_candidate_specs().items():
         print(f"  [1/2] {N_SPLITS}-Fold CV & Tuning {model_name} ({spec['n_iter']} iter)...", flush=True)
 
+        if uses_fold_density:
+            cv_estimator = Pipeline([
+                ("density", FoldFireDensityTransformer(feature_cols=features, zone_col="__zone_key__")),
+                ("model", clone(spec["estimator"])),
+            ])
+            param_prefix = "model__"
+        else:
+            cv_estimator = clone(spec["estimator"])
+            param_prefix = ""
+
         search = RandomizedSearchCV(
-            estimator=spec["estimator"],
-            param_distributions=spec["param_distributions"],
+            estimator=cv_estimator,
+            param_distributions=prefix_param_grid(spec["param_distributions"], param_prefix),
             n_iter=spec["n_iter"],
             scoring=SCORING_METRICS,
-            refit="roc_auc",
-            cv=cv_splitter,
+            refit=False,  # Kita refit manual ke estimator produksi bersih setelah parameter terbaik terpilih
+            cv=cv_splits,
             random_state=42,
-            n_jobs=1,  # Estimator di dalam sudah paralel (n_jobs=-1)
+            n_jobs=1,
             verbose=0,
         )
-        search.fit(X_train, y_train)
-        model = search.best_estimator_
+        search.fit(X_train_cv, y_train)
 
-        per_fold, cv_summary = extract_cv_breakdown(search, N_SPLITS)
-        best_params = clean_params(search.best_params_)
+        cv_res = search.cv_results_
+        best_idx = int(np.argmax(cv_res["mean_test_roc_auc"]))
+        best_params = clean_params(strip_param_prefix(cv_res["params"][best_idx], param_prefix))
+        per_fold, cv_summary = extract_cv_breakdown(cv_res, best_idx, N_SPLITS)
 
-        # 1. Kalibrasi probabilitas pada Validation Set (2023)
-        raw_val_prob = model.predict_proba(X_val)[:, 1]
+        # Refit final pada penuh Train 2013-2022 dengan fitur produksi (100% kompatibel dengan cron BMKG)
+        final_model = clone(spec["estimator"]).set_params(**best_params)
+        final_model.fit(X_train_prod, y_train)
+
+        # Kalibrasi probabilitas & pencarian threshold pada Validation Set (2023)
+        raw_val_prob = final_model.predict_proba(X_val)[:, 1]
         calibrator = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
         calibrator.fit(raw_val_prob, y_val)
 
         cal_val_prob = calibrator.transform(raw_val_prob)
         best_thresh = find_best_threshold(y_val, cal_val_prob)
-
-        # 2. Evaluasi akhir satu kali pada Test Set (2024-2025, imbalanced alami)
-        raw_test_prob = model.predict_proba(X_test)[:, 1]
-        cal_test_prob = calibrator.transform(raw_test_prob)
-        test_preds = (cal_test_prob >= best_thresh).astype(int)
-
-        tn, fp, fn, tp = confusion_matrix(y_test, test_preds).ravel()
-        acc = accuracy_score(y_test, test_preds)
-        prec = precision_score(y_test, test_preds, zero_division=0)
-        rec = recall_score(y_test, test_preds, zero_division=0)
-        f1 = f1_score(y_test, test_preds, zero_division=0)
-        roc_auc = roc_auc_score(y_test, cal_test_prob)
-        pr_auc = average_precision_score(y_test, cal_test_prob)
-        brier = brier_score_loss(y_test, cal_test_prob)
-        fpr = fp / (fp + tn) if (fp + tn) > 0 else 0.0
-        feat_imp = extract_feature_importance(model, features)
+        val_metrics = compute_classification_metrics(y_val, cal_val_prob, best_thresh)
 
         print(
-            f"  [2/2] Selesai! CV(k={N_SPLITS}) ROC-AUC: {cv_summary['roc_auc_mean']:.4f} ± {cv_summary['roc_auc_std']:.4f} | "
-            f"Test Acc: {acc*100:.2f}%, F1: {f1:.4f}, Recall: {rec:.4f}, Thresh: {best_thresh}"
+            f"  [2/2] Selesai! CV ROC-AUC: {cv_summary['roc_auc_mean']:.4f} ± {cv_summary['roc_auc_std']:.4f} | "
+            f"Val 2023 Acc: {val_metrics['accuracy']*100:.2f}%, F1: {val_metrics['f1_score']:.4f}, "
+            f"Rec: {val_metrics['recall']:.4f}, Thresh: {best_thresh}"
         )
         print(f"        Best Params: {best_params}")
-
-        record = {
-            "model_name": model_name,
-            "scenario": scenario_name,
-            "features_used": features,
-            "decision_threshold": best_thresh,
-            "accuracy": round(float(acc), 4),
-            "precision": round(float(prec), 4),
-            "recall": round(float(rec), 4),
-            "f1_score": round(float(f1), 4),
-            "roc_auc": round(float(roc_auc), 4),
-            "pr_auc": round(float(pr_auc), 4),
-            "brier_score": round(float(brier), 4),
-            "false_positive_rate": round(float(fpr), 4),
-            "confusion_matrix": {
-                "tn": int(tn),
-                "fp": int(fp),
-                "fn": int(fn),
-                "tp": int(tp),
-            },
-            "feature_importance_pct": feat_imp,
-            "is_active": False,
-        }
-        results.append(record)
 
         tuning_logs.append({
             "scenario": scenario_name,
             "model_name": model_name,
             "cv_strategy": cv_label,
-            "tuning_method": f"RandomizedSearchCV(n_iter={spec['n_iter']}, refit='roc_auc')",
+            "tuning_method": f"RandomizedSearchCV(n_iter={spec['n_iter']}, metric='roc_auc')",
             "best_params": best_params,
+            "decision_threshold": best_thresh,
+            "fold_date_ranges": fold_ranges,
             "cv_summary": cv_summary,
             "cv_per_fold": per_fold,
+            "val_2023_metrics": val_metrics,
         })
 
         for fold_row in per_fold:
@@ -329,8 +457,8 @@ def evaluate_scenario(
             "pr_auc": f"{cv_summary['pr_auc_mean']:.4f} ± {cv_summary['pr_auc_std']:.4f}",
         })
 
-        artifacts[model_name] = {
-            "base_model": model,
+        artifacts[(scenario_name, model_name)] = {
+            "base_model": final_model,
             "calibrator": calibrator,
             "features": features,
             "threshold": best_thresh,
@@ -338,7 +466,43 @@ def evaluate_scenario(
             "scenario": scenario_name,
         }
 
-    return results, tuning_logs, cv_rows_csv, artifacts
+    return tuning_logs, cv_rows_csv, artifacts
+
+
+def evaluate_on_test_set(
+    all_artifacts: dict, winner_key: tuple[str, str], test_df: pd.DataFrame
+) -> list[dict]:
+    """Evaluasi blind satu kali pada Test Set 2024-2025 SETELAH model pemenang terkunci."""
+    y_test = test_df["fire"].values
+    results = []
+
+    for (scenario_name, model_name), art in all_artifacts.items():
+        X_test = test_df[art["features"]]
+        raw_test_prob = art["base_model"].predict_proba(X_test)[:, 1]
+        cal_test_prob = art["calibrator"].transform(raw_test_prob)
+
+        m = compute_classification_metrics(y_test, cal_test_prob, art["threshold"])
+        feat_imp = extract_feature_importance(art["base_model"], art["features"])
+
+        results.append({
+            "model_name": model_name,
+            "scenario": scenario_name,
+            "features_used": art["features"],
+            "decision_threshold": art["threshold"],
+            "accuracy": m["accuracy"],
+            "precision": m["precision"],
+            "recall": m["recall"],
+            "f1_score": m["f1_score"],
+            "roc_auc": m["roc_auc"],
+            "pr_auc": m["pr_auc"],
+            "brier_score": m["brier_score"],
+            "false_positive_rate": m["false_positive_rate"],
+            "confusion_matrix": m["confusion_matrix"],
+            "feature_importance_pct": feat_imp,
+            "is_active": (scenario_name, model_name) == winner_key,
+        })
+
+    return results
 
 
 def main():
@@ -347,42 +511,59 @@ def main():
     val_df = pd.read_parquet(DATA_DIR / "val_2023.parquet")
     test_df = pd.read_parquet(DATA_DIR / "test_2024_2025.parquet")
 
-    res_a, log_a, csv_a, art_a = evaluate_scenario(
-        "Plan A (Pure Meteorology)", PLAN_A_FEATURES, train_df, val_df, test_df
-    )
-    res_b, log_b, csv_b, art_b = evaluate_scenario(
-        "Plan B (Ablation + Spatial Density)", PLAN_B_FEATURES, train_df, val_df, test_df
+    train_sorted, _, zone_col = prepare_sorted_train(train_df)
+    cv_splits, fold_ranges = build_unique_date_splits(
+        train_sorted["__norm_date__"].to_numpy(), n_splits=N_SPLITS
     )
 
-    all_results = res_a + res_b
+    print("\nBatas Tanggal 5-Fold Unique-Date TimeSeriesSplit (Train 2013-2022):")
+    for fr in fold_ranges:
+        print(
+            f"  Fold {fr['fold']}: Train [{fr['train_start']} s.d. {fr['train_end']}] ({fr['train_rows']:,} baris) "
+            f"-> Val [{fr['val_start']} s.d. {fr['val_end']}] ({fr['val_rows']:,} baris)"
+        )
+
+    # 1. Training, CV, Tuning, & Validasi (2023) — Test Set belum disentuh sama sekali
+    log_a, csv_a, art_a = train_and_validate_scenario(
+        "Plan A (Pure Meteorology)", PLAN_A_FEATURES, train_sorted, val_df, zone_col, cv_splits, fold_ranges
+    )
+    log_b, csv_b, art_b = train_and_validate_scenario(
+        "Plan B (Ablation + Spatial Density)", PLAN_B_FEATURES, train_sorted, val_df, zone_col, cv_splits, fold_ranges
+    )
+
     all_tuning_logs = log_a + log_b
     all_cv_csv = csv_a + csv_b
-    all_artifacts = {("Plan A (Pure Meteorology)", k): v for k, v in art_a.items()}
-    all_artifacts.update({("Plan B (Ablation + Spatial Density)", k): v for k, v in art_b.items()})
+    all_artifacts = {**art_a, **art_b}
 
-    # Aturan Seleksi Pemenang:
-    # Prioritaskan Plan A jika ada model dengan Accuracy >= 85%, urutkan berdasarkan F1 + Recall tertinggi
-    eligible_a = [r for r in res_a if r["accuracy"] >= 0.85]
-    eligible_b = [r for r in res_b if r["accuracy"] >= 0.85]
+    # 2. Seleksi Pemenang MURNI berbasis 5-Fold CV (out-of-fold) & Validation Set 2023
+    winner_cv_log = max(
+        all_tuning_logs,
+        key=lambda log: (
+            log["cv_summary"]["roc_auc_mean"],
+            log["val_2023_metrics"]["f1_score"],
+            log["val_2023_metrics"]["recall"],
+        ),
+    )
+    winner_key = (winner_cv_log["scenario"], winner_cv_log["model_name"])
+    print(
+        f"\n>>> PEMENANG TERPILIH (BERBASIS CV + VAL 2023, SEBELUM TEST SET): "
+        f"{winner_key[1]} [{winner_key[0]}] "
+        f"(CV ROC-AUC: {winner_cv_log['cv_summary']['roc_auc_mean']:.4f}, "
+        f"Val F1: {winner_cv_log['val_2023_metrics']['f1_score']:.4f})"
+    )
 
-    if eligible_a:
-        winner_rec = max(eligible_a, key=lambda r: (r["f1_score"], r["recall"], r["accuracy"]))
-    elif eligible_b:
-        winner_rec = max(eligible_b, key=lambda r: (r["f1_score"], r["recall"], r["accuracy"]))
-    else:
-        winner_rec = max(all_results, key=lambda r: (r["accuracy"], r["f1_score"]))
-
-    for r in all_results:
-        if r["scenario"] == winner_rec["scenario"] and r["model_name"] == winner_rec["model_name"]:
-            r["is_active"] = True
+    # 3. Evaluasi Final Blind satu kali pada Test Set 2024-2025
+    all_results = evaluate_on_test_set(all_artifacts, winner_key, test_df)
+    winner_rec = next(r for r in all_results if r["is_active"])
 
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    winner_key = (winner_rec["scenario"], winner_rec["model_name"])
     joblib.dump(all_artifacts[winner_key], MODELS_DIR / "winner_model.joblib")
 
+    pos_rate = test_df["fire"].mean() * 100.0
     metrics_payload = {
-        "evaluation_dataset": "Test Set 2024-2025 (106,726 rows, natural imbalanced 12.57% positive)",
+        "evaluation_dataset": f"Test Set 2024-2025 ({len(test_df):,} rows, natural imbalanced {pos_rate:.2f}% positive)",
         "calibration_method": "IsotonicRegression fitted on Validation Set 2023",
+        "selection_method": "5-Fold Unique-Date TimeSeriesSplit CV ROC-AUC + Validation Set 2023 F1/Recall (blind to Test Set)",
         "active_winner": {
             "model_name": winner_rec["model_name"],
             "scenario": winner_rec["scenario"],
@@ -401,9 +582,9 @@ def main():
     )
     pd.DataFrame(all_cv_csv).to_csv(MODELS_DIR / "cv_5fold_summary.csv", index=False)
 
-    # 1. Cetak Ringkasan 5-Fold Cross-Validation Semua Model
+    # Ringkasan 1: 5-Fold Unique-Date CV (Mean ± Std)
     print("\n" + "=" * 78)
-    print(f"RINGKASAN {N_SPLITS}-FOLD CROSS-VALIDATION (MEAN ± STD PADA TRAIN 2013-2022)")
+    print(f"RINGKASAN {N_SPLITS}-FOLD UNIQUE-DATE CV (TRAIN 2013-2022, BEBAS DENSITY LEAKAGE)")
     print("=" * 78)
     cv_table = pd.DataFrame([
         {
@@ -413,21 +594,17 @@ def main():
             "F1 (CV)": f"{log['cv_summary']['f1_mean']:.4f} ± {log['cv_summary']['f1_std']:.4f}",
             "Recall (CV)": f"{log['cv_summary']['recall_mean']:.4f} ± {log['cv_summary']['recall_std']:.4f}",
             "ROC-AUC (CV)": f"{log['cv_summary']['roc_auc_mean']:.4f} ± {log['cv_summary']['roc_auc_std']:.4f}",
+            "Val23 F1": log["val_2023_metrics"]["f1_score"],
         }
         for log in all_tuning_logs
     ])
     print(cv_table.to_string(index=False))
 
-    # 2. Cetak Rincian Fold 1..5 khusus Model Pemenang (siap masuk laporan)
-    winner_cv_log = next(
-        log for log in all_tuning_logs
-        if log["scenario"] == winner_rec["scenario"] and log["model_name"] == winner_rec["model_name"]
-    )
+    # Ringkasan 2: Rincian Fold 1-5 Model Pemenang
     print("\n" + "=" * 78)
     print(f"RINCIAN FOLD 1-{N_SPLITS} MODEL PEMENANG: {winner_rec['model_name']} [{winner_rec['scenario']}]")
     print("=" * 78)
-    fold_df = pd.DataFrame(winner_cv_log["cv_per_fold"])
-    print(fold_df.to_string(index=False))
+    print(pd.DataFrame(winner_cv_log["cv_per_fold"]).to_string(index=False))
     s = winner_cv_log["cv_summary"]
     print(
         f"Mean ± Std -> Acc: {s['accuracy_mean']*100:.2f}% ± {s['accuracy_std']*100:.2f}% | "
@@ -437,9 +614,9 @@ def main():
         f"ROC-AUC: {s['roc_auc_mean']:.4f} ± {s['roc_auc_std']:.4f}"
     )
 
-    # 3. Cetak Ringkasan Test Set 2024-2025
+    # Ringkasan 3: Evaluasi Final Blind Test Set 2024-2025
     print("\n" + "=" * 78)
-    print("RINGKASAN EVALUASI TEST SET (2024-2025 - IMBALANCED ALAMI)")
+    print("RINGKASAN EVALUASI FINAL BLIND TEST SET (2024-2025 - IMBALANCED ALAMI)")
     print("=" * 78)
     summary_df = pd.DataFrame([
         {
