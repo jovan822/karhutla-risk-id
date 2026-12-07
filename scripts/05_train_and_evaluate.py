@@ -69,21 +69,50 @@ SCORING_METRICS = {
 }
 
 
+class PlattLogitCalibrator(BaseEstimator):
+    """
+    Platt Scaling (Sigmoid Calibration) pada ruang log-odds (logit).
+    Menyediakan method .transform(probs) agar 100% drop-in compatible dengan
+    IsotonicRegression di 07_daily_inference_cron.py.
+    """
+
+    def __init__(self, eps: float = 1e-6):
+        self.eps = eps
+
+    def _to_logit(self, probs: np.ndarray) -> np.ndarray:
+        p = np.clip(np.asarray(probs, dtype=float), self.eps, 1.0 - self.eps)
+        return np.log(p / (1.0 - p)).reshape(-1, 1)
+
+    def fit(self, probs: np.ndarray, y: np.ndarray):
+        X_logit = self._to_logit(probs)
+        self.lr_ = LogisticRegression(C=1.0, solver="lbfgs", random_state=42)
+        self.lr_.fit(X_logit, y)
+        return self
+
+    def transform(self, probs: np.ndarray) -> np.ndarray:
+        X_logit = self._to_logit(probs)
+        return self.lr_.predict_proba(X_logit)[:, 1]
+
+
 class FoldFireDensityTransformer(BaseEstimator, TransformerMixin):
     """
-    Menghitung ulang hist_fire_density HANYA dari data latih di dalam setiap fold CV
-    agar tidak ada kebocoran informasi masa depan dari periode 2013-2022 ke fold awal.
+    Menghitung ulang hist_fire_density HANYA dari data latih di setiap fold CV.
+    Menggunakan sum(fire) / durasi_tahun_aktual_fold / area_km2 agar skala fitur
+    100% identik dengan hist_fire_density produksi (fire_count_13_22 / 10.0 / area_km2)
+    meskipun train set telah mengalami negative undersampling 1:2.
     """
 
     def __init__(
         self,
         feature_cols: list,
         zone_col: str = "__zone_key__",
+        date_col: str = "__date_key__",
         area_col: str = "area_km2",
         density_col: str = "hist_fire_density",
     ):
         self.feature_cols = feature_cols
         self.zone_col = zone_col
+        self.date_col = date_col
         self.area_col = area_col
         self.density_col = density_col
 
@@ -91,19 +120,24 @@ class FoldFireDensityTransformer(BaseEstimator, TransformerMixin):
         y_arr = np.asarray(y, dtype=float)
         area_arr = np.maximum(np.nan_to_num(X[self.area_col].to_numpy(dtype=float), nan=1.0), 1.0)
 
+        dates = pd.to_datetime(X[self.date_col])
+        span_days = (dates.max() - dates.min()).days + 1
+        n_years = max(span_days / 365.25, 0.5)
+
         tmp = pd.DataFrame({
             "zone": X[self.zone_col].values,
             "area": area_arr,
             "y": y_arr,
         })
         stats = tmp.groupby("zone", sort=False).agg(
-            fire_rate=("y", "mean"),
+            fire_count=("y", "sum"),
             area_km2=("area", "first"),
         )
-        # Densitas tahunan (hari kebakaran per tahun per km2) agar skala stabil lintas ukuran fold
-        stats["density"] = (stats["fire_rate"] * 365.25) / np.maximum(stats["area_km2"], 1.0)
+        # Kejadian api per tahun per km2 (identik dengan rumus 02_build_spatial_mask.py)
+        stats["density"] = (stats["fire_count"] / n_years) / np.maximum(stats["area_km2"], 1.0)
+
         self.zone_density_map_ = stats["density"].to_dict()
-        self.global_density_ = float((y_arr.mean() * 365.25) / max(float(area_arr.mean()), 1.0))
+        self.global_density_ = float(stats["density"].median()) if len(stats) > 0 else 0.0
         return self
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
@@ -179,54 +213,108 @@ def build_unique_date_splits(
 
 
 def build_candidate_specs():
-    """Model dasar beserta ruang pencarian hyperparameter untuk RandomizedSearchCV."""
+    """
+    Model dasar beserta ruang pencarian hyperparameter ter-regularisasi.
+    CATATAN: is_unbalance / class_weight='balanced' sengaja DILEPAS karena
+    train_2013_2022.parquet sudah melalui negative undersampling 1:2 di skrip 04.
+    """
     return {
         "LightGBM": {
             "estimator": lgb.LGBMClassifier(
                 subsample_for_bin=50000,
                 subsample_freq=1,
-                is_unbalance=True,
                 random_state=42,
                 n_jobs=-1,
                 verbose=-1,
             ),
             "param_distributions": {
-                "n_estimators": [300, 450, 600],
-                "learning_rate": [0.03, 0.05, 0.08],
-                "num_leaves": [31, 47, 63],
-                "max_depth": [-1, 8, 12],
-                "min_child_samples": [20, 40, 80],
-                "subsample": [0.8, 0.85, 0.95],
+                "n_estimators": [250, 350, 500, 650],
+                "learning_rate": [0.02, 0.03, 0.05, 0.08],
+                "num_leaves": [15, 23, 31],
+                "max_depth": [5, 7, 10, -1],
+                "min_child_samples": [30, 50, 80, 120],
+                "subsample": [0.75, 0.85, 0.95],
                 "colsample_bytree": [0.75, 0.85, 1.0],
+                "reg_alpha": [0.0, 0.1, 0.5, 1.0],
+                "reg_lambda": [0.0, 1.0, 3.0, 5.0],
             },
-            "n_iter": 8,
+            "n_iter": 20,
         },
         "Random Forest": {
             "estimator": RandomForestClassifier(
-                class_weight="balanced",
-                max_samples=0.6,
+                max_samples=0.7,
                 random_state=42,
                 n_jobs=-1,
             ),
             "param_distributions": {
-                "n_estimators": [120, 160, 200],
-                "max_depth": [12, 16, 20],
-                "min_samples_leaf": [3, 5, 10],
+                "n_estimators": [150, 220, 300],
+                "max_depth": [10, 14, 18],
+                "min_samples_leaf": [5, 10, 20],
                 "max_features": ["sqrt", 0.7],
             },
-            "n_iter": 4,
+            "n_iter": 8,
         },
         "Logistic Regression": {
             "estimator": Pipeline([
                 ("scaler", StandardScaler()),
-                ("clf", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)),
+                ("clf", LogisticRegression(max_iter=1000, random_state=42)),
             ]),
             "param_distributions": {
                 "clf__C": [0.01, 0.05, 0.1, 0.5, 1.0, 5.0],
             },
-            "n_iter": 5,
+            "n_iter": 6,
         },
     }
+
+
+def fit_best_calibrator(raw_val_prob: np.ndarray, y_val: np.ndarray) -> tuple[object, str, dict]:
+    """
+    Membandingkan Platt Scaling (Sigmoid di ruang logit) vs IsotonicRegression
+    pada Validation Set 2023 menggunakan 5-Fold TimeSeriesSplit out-of-fold
+    agar evaluasi Brier Score bebas in-sample overfitting Isotonic, lalu me-refit
+    pemenangnya pada penuh Validation Set 2023.
+    """
+    tscv = TimeSeriesSplit(n_splits=5)
+    oof_sig = np.zeros_like(raw_val_prob, dtype=float)
+    oof_iso = np.zeros_like(raw_val_prob, dtype=float)
+    eval_mask = np.zeros(len(y_val), dtype=bool)
+
+    for tr_idx, va_idx in tscv.split(raw_val_prob):
+        if len(np.unique(y_val[tr_idx])) < 2:
+            continue
+        sig = PlattLogitCalibrator().fit(raw_val_prob[tr_idx], y_val[tr_idx])
+        iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(
+            raw_val_prob[tr_idx], y_val[tr_idx]
+        )
+        oof_sig[va_idx] = sig.transform(raw_val_prob[va_idx])
+        oof_iso[va_idx] = iso.transform(raw_val_prob[va_idx])
+        eval_mask[va_idx] = True
+
+    if eval_mask.sum() > 0:
+        brier_sig = float(brier_score_loss(y_val[eval_mask], oof_sig[eval_mask]))
+        brier_iso = float(brier_score_loss(y_val[eval_mask], oof_iso[eval_mask]))
+    else:
+        sig_full = PlattLogitCalibrator().fit(raw_val_prob, y_val)
+        iso_full = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(raw_val_prob, y_val)
+        brier_sig = float(brier_score_loss(y_val, sig_full.transform(raw_val_prob)))
+        brier_iso = float(brier_score_loss(y_val, iso_full.transform(raw_val_prob)))
+
+    # Pilih Brier Score terendah (tie-breaker memilih Sigmoid karena kurva probabilitas mulus)
+    if brier_sig <= brier_iso + 1e-4:
+        calibrator = PlattLogitCalibrator().fit(raw_val_prob, y_val)
+        cal_name = "PlattLogitSigmoid"
+    else:
+        calibrator = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip").fit(
+            raw_val_prob, y_val
+        )
+        cal_name = "IsotonicRegression"
+
+    cal_diag = {
+        "selected": cal_name,
+        "oof_brier_sigmoid": round(brier_sig, 5),
+        "oof_brier_isotonic": round(brier_iso, 5),
+    }
+    return calibrator, cal_name, cal_diag
 
 
 def prefix_param_grid(param_dist: dict, prefix: str) -> dict:
@@ -262,11 +350,15 @@ def extract_feature_importance(model, feature_names: list) -> dict:
 
 
 def find_best_threshold(y_val: np.ndarray, val_probs: np.ndarray) -> float:
-    """Mencari threshold pada Validation Set (2023) untuk menyeimbangkan F1 & Akurasi."""
-    best_t = 0.50
+    """
+    Mencari threshold pada Validation Set (2023) mulai 0.10 s.d. 0.70
+    agar tetap optimal setelah probabilitas terkalibrasi ke base-rate alami,
+    dengan guardrail akurasi >= 0.83.
+    """
+    best_t = 0.35
     best_score = -1.0
 
-    for t in np.arange(0.35, 0.71, 0.02):
+    for t in np.arange(0.10, 0.71, 0.02):
         preds = (val_probs >= t).astype(int)
         acc = accuracy_score(y_val, preds)
         f1 = f1_score(y_val, preds, zero_division=0)
@@ -336,12 +428,12 @@ def train_and_validate_scenario(
     fold_ranges: list,
 ):
     """
-    Tahap Training, 5-Fold Unique-Date CV, Tuning, dan Validasi (2023).
+    Tahap Training, 5-Fold Unique-Date CV, Tuning berbasis PR-AUC, dan Validasi (2023).
     CATATAN: test_df sengaja TIDAK diterima di fungsi ini agar seleksi model bebas test leakage.
     """
     uses_fold_density = "hist_fire_density" in features
     cv_label = (
-        f"UniqueDateTimeSeriesSplit(k={N_SPLITS}) + Fold-Only hist_fire_density"
+        f"UniqueDateTimeSeriesSplit(k={N_SPLITS}) + TrueAnnual FoldFireDensity"
         if uses_fold_density
         else f"UniqueDateTimeSeriesSplit(k={N_SPLITS})"
     )
@@ -357,6 +449,7 @@ def train_and_validate_scenario(
     if uses_fold_density:
         X_train_cv = X_train_prod.copy()
         X_train_cv["__zone_key__"] = train_sorted[zone_col].values
+        X_train_cv["__date_key__"] = train_sorted["__norm_date__"].values
     else:
         X_train_cv = X_train_prod
 
@@ -372,7 +465,14 @@ def train_and_validate_scenario(
 
         if uses_fold_density:
             cv_estimator = Pipeline([
-                ("density", FoldFireDensityTransformer(feature_cols=features, zone_col="__zone_key__")),
+                (
+                    "density",
+                    FoldFireDensityTransformer(
+                        feature_cols=features,
+                        zone_col="__zone_key__",
+                        date_col="__date_key__",
+                    ),
+                ),
                 ("model", clone(spec["estimator"])),
             ])
             param_prefix = "model__"
@@ -385,7 +485,7 @@ def train_and_validate_scenario(
             param_distributions=prefix_param_grid(spec["param_distributions"], param_prefix),
             n_iter=spec["n_iter"],
             scoring=SCORING_METRICS,
-            refit=False,  # Kita refit manual ke estimator produksi bersih setelah parameter terbaik terpilih
+            refit=False,
             cv=cv_splits,
             random_state=42,
             n_jobs=1,
@@ -394,7 +494,8 @@ def train_and_validate_scenario(
         search.fit(X_train_cv, y_train)
 
         cv_res = search.cv_results_
-        best_idx = int(np.argmax(cv_res["mean_test_roc_auc"]))
+        # Seleksi hyperparameter terbaik menggunakan PR-AUC (Average Precision)
+        best_idx = int(np.argmax(cv_res["mean_test_pr_auc"]))
         best_params = clean_params(strip_param_prefix(cv_res["params"][best_idx], param_prefix))
         per_fold, cv_summary = extract_cv_breakdown(cv_res, best_idx, N_SPLITS)
 
@@ -402,19 +503,23 @@ def train_and_validate_scenario(
         final_model = clone(spec["estimator"]).set_params(**best_params)
         final_model.fit(X_train_prod, y_train)
 
-        # Kalibrasi probabilitas & pencarian threshold pada Validation Set (2023)
+        # Adu kalibrasi probabilitas (Sigmoid vs Isotonic) & pencarian threshold pada Val Set (2023)
         raw_val_prob = final_model.predict_proba(X_val)[:, 1]
-        calibrator = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
-        calibrator.fit(raw_val_prob, y_val)
+        calibrator, cal_name, cal_diag = fit_best_calibrator(raw_val_prob, y_val)
 
         cal_val_prob = calibrator.transform(raw_val_prob)
         best_thresh = find_best_threshold(y_val, cal_val_prob)
         val_metrics = compute_classification_metrics(y_val, cal_val_prob, best_thresh)
 
         print(
-            f"  [2/2] Selesai! CV ROC-AUC: {cv_summary['roc_auc_mean']:.4f} ± {cv_summary['roc_auc_std']:.4f} | "
-            f"Val 2023 Acc: {val_metrics['accuracy']*100:.2f}%, F1: {val_metrics['f1_score']:.4f}, "
-            f"Rec: {val_metrics['recall']:.4f}, Thresh: {best_thresh}"
+            f"  [2/2] Selesai! CV PR-AUC: {cv_summary['pr_auc_mean']:.4f} ± {cv_summary['pr_auc_std']:.4f} | "
+            f"CV ROC-AUC: {cv_summary['roc_auc_mean']:.4f} | Calib: {cal_name} "
+            f"(Sig={cal_diag['oof_brier_sigmoid']:.4f} vs Iso={cal_diag['oof_brier_isotonic']:.4f})"
+        )
+        print(
+            f"        Val 2023 -> Acc: {val_metrics['accuracy']*100:.2f}%, F1: {val_metrics['f1_score']:.4f}, "
+            f"PR-AUC: {val_metrics['pr_auc']:.4f}, Rec: {val_metrics['recall']:.4f}, "
+            f"Thresh: {best_thresh} | MaxProb: {cal_val_prob.max():.3f}"
         )
         print(f"        Best Params: {best_params}")
 
@@ -422,7 +527,8 @@ def train_and_validate_scenario(
             "scenario": scenario_name,
             "model_name": model_name,
             "cv_strategy": cv_label,
-            "tuning_method": f"RandomizedSearchCV(n_iter={spec['n_iter']}, metric='roc_auc')",
+            "tuning_method": f"RandomizedSearchCV(n_iter={spec['n_iter']}, metric='pr_auc')",
+            "calibration_comparison": cal_diag,
             "best_params": best_params,
             "decision_threshold": best_thresh,
             "fold_date_ranges": fold_ranges,
@@ -460,6 +566,7 @@ def train_and_validate_scenario(
         artifacts[(scenario_name, model_name)] = {
             "base_model": final_model,
             "calibrator": calibrator,
+            "calibration_method": cal_name,
             "features": features,
             "threshold": best_thresh,
             "model_name": model_name,
@@ -487,6 +594,7 @@ def evaluate_on_test_set(
         results.append({
             "model_name": model_name,
             "scenario": scenario_name,
+            "calibration_method": art["calibration_method"],
             "features_used": art["features"],
             "decision_threshold": art["threshold"],
             "accuracy": m["accuracy"],
@@ -497,6 +605,8 @@ def evaluate_on_test_set(
             "pr_auc": m["pr_auc"],
             "brier_score": m["brier_score"],
             "false_positive_rate": m["false_positive_rate"],
+            "max_calibrated_prob": round(float(cal_test_prob.max()), 4),
+            "p99_calibrated_prob": round(float(np.percentile(cal_test_prob, 99)), 4),
             "confusion_matrix": m["confusion_matrix"],
             "feature_importance_pct": feat_imp,
             "is_active": (scenario_name, model_name) == winner_key,
@@ -535,20 +645,21 @@ def main():
     all_cv_csv = csv_a + csv_b
     all_artifacts = {**art_a, **art_b}
 
-    # 2. Seleksi Pemenang MURNI berbasis 5-Fold CV (out-of-fold) & Validation Set 2023
+    # 2. Seleksi Pemenang berbasis PR-AUC Validation 2023 (imbalanced alami) & CV PR-AUC
     winner_cv_log = max(
         all_tuning_logs,
         key=lambda log: (
-            log["cv_summary"]["roc_auc_mean"],
+            log["val_2023_metrics"]["pr_auc"],
+            log["cv_summary"]["pr_auc_mean"],
             log["val_2023_metrics"]["f1_score"],
-            log["val_2023_metrics"]["recall"],
         ),
     )
     winner_key = (winner_cv_log["scenario"], winner_cv_log["model_name"])
     print(
-        f"\n>>> PEMENANG TERPILIH (BERBASIS CV + VAL 2023, SEBELUM TEST SET): "
+        f"\n>>> PEMENANG TERPILIH (BERBASIS VAL 2023 PR-AUC + CV PR-AUC, SEBELUM TEST SET): "
         f"{winner_key[1]} [{winner_key[0]}] "
-        f"(CV ROC-AUC: {winner_cv_log['cv_summary']['roc_auc_mean']:.4f}, "
+        f"(Val PR-AUC: {winner_cv_log['val_2023_metrics']['pr_auc']:.4f}, "
+        f"CV PR-AUC: {winner_cv_log['cv_summary']['pr_auc_mean']:.4f}, "
         f"Val F1: {winner_cv_log['val_2023_metrics']['f1_score']:.4f})"
     )
 
@@ -562,14 +673,17 @@ def main():
     pos_rate = test_df["fire"].mean() * 100.0
     metrics_payload = {
         "evaluation_dataset": f"Test Set 2024-2025 ({len(test_df):,} rows, natural imbalanced {pos_rate:.2f}% positive)",
-        "calibration_method": "IsotonicRegression fitted on Validation Set 2023",
-        "selection_method": "5-Fold Unique-Date TimeSeriesSplit CV ROC-AUC + Validation Set 2023 F1/Recall (blind to Test Set)",
+        "calibration_method": f"{winner_rec['calibration_method']} selected via OOF Brier Score on Validation Set 2023",
+        "selection_method": "Validation Set 2023 PR-AUC + 5-Fold Unique-Date TimeSeriesSplit CV PR-AUC (blind to Test Set)",
         "active_winner": {
             "model_name": winner_rec["model_name"],
             "scenario": winner_rec["scenario"],
+            "calibration_method": winner_rec["calibration_method"],
             "accuracy": winner_rec["accuracy"],
             "f1_score": winner_rec["f1_score"],
             "recall": winner_rec["recall"],
+            "pr_auc": winner_rec["pr_auc"],
+            "roc_auc": winner_rec["roc_auc"],
             "decision_threshold": winner_rec["decision_threshold"],
         },
         "models": all_results,
@@ -584,16 +698,16 @@ def main():
 
     # Ringkasan 1: 5-Fold Unique-Date CV (Mean ± Std)
     print("\n" + "=" * 78)
-    print(f"RINGKASAN {N_SPLITS}-FOLD UNIQUE-DATE CV (TRAIN 2013-2022, BEBAS DENSITY LEAKAGE)")
+    print(f"RINGKASAN {N_SPLITS}-FOLD UNIQUE-DATE CV (TRAIN 2013-2022, TRUE-SCALE FOLD DENSITY)")
     print("=" * 78)
     cv_table = pd.DataFrame([
         {
             "Skenario": "Plan A" if "Plan A" in log["scenario"] else "Plan B",
             "Model": log["model_name"],
-            "Acc (CV)": f"{log['cv_summary']['accuracy_mean']*100:.2f}% ± {log['cv_summary']['accuracy_std']*100:.2f}%",
-            "F1 (CV)": f"{log['cv_summary']['f1_mean']:.4f} ± {log['cv_summary']['f1_std']:.4f}",
-            "Recall (CV)": f"{log['cv_summary']['recall_mean']:.4f} ± {log['cv_summary']['recall_std']:.4f}",
+            "Calib": log["calibration_comparison"]["selected"][:7],
+            "PR-AUC (CV)": f"{log['cv_summary']['pr_auc_mean']:.4f} ± {log['cv_summary']['pr_auc_std']:.4f}",
             "ROC-AUC (CV)": f"{log['cv_summary']['roc_auc_mean']:.4f} ± {log['cv_summary']['roc_auc_std']:.4f}",
+            "Val23 PR-AUC": log["val_2023_metrics"]["pr_auc"],
             "Val23 F1": log["val_2023_metrics"]["f1_score"],
         }
         for log in all_tuning_logs
@@ -611,7 +725,7 @@ def main():
         f"Prec: {s['precision_mean']:.4f} ± {s['precision_std']:.4f} | "
         f"Rec: {s['recall_mean']:.4f} ± {s['recall_std']:.4f} | "
         f"F1: {s['f1_mean']:.4f} ± {s['f1_std']:.4f} | "
-        f"ROC-AUC: {s['roc_auc_mean']:.4f} ± {s['roc_auc_std']:.4f}"
+        f"PR-AUC: {s['pr_auc_mean']:.4f} ± {s['pr_auc_std']:.4f}"
     )
 
     # Ringkasan 3: Evaluasi Final Blind Test Set 2024-2025
@@ -622,6 +736,7 @@ def main():
         {
             "Skenario": "Plan A" if "Plan A" in r["scenario"] else "Plan B",
             "Model": r["model_name"],
+            "Thresh": r["decision_threshold"],
             "Acc (%)": round(r["accuracy"] * 100, 2),
             "Prec": r["precision"],
             "Recall": r["recall"],
@@ -629,6 +744,7 @@ def main():
             "ROC-AUC": r["roc_auc"],
             "PR-AUC": r["pr_auc"],
             "Brier": r["brier_score"],
+            "MaxP": r["max_calibrated_prob"],
             "Aktif": "YA" if r["is_active"] else "-",
         }
         for r in all_results
@@ -636,6 +752,8 @@ def main():
     print(summary_df.to_string(index=False))
 
     print(f"\nModel Pemenang Aktif : {winner_rec['model_name']} [{winner_rec['scenario']}]")
+    print(f"Metode Kalibrasi     : {winner_rec['calibration_method']}")
+    print(f"Decision Threshold   : {winner_rec['decision_threshold']} (Max Prob Test: {winner_rec['max_calibrated_prob']}, P99: {winner_rec['p99_calibrated_prob']})")
     print(f"Best Hyperparameters : {winner_cv_log['best_params']}")
     print("Top Feature Importance Model Pemenang:")
     for feat, pct in list(winner_rec["feature_importance_pct"].items())[:6]:

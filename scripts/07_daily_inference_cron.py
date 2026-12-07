@@ -13,6 +13,8 @@ import requests
 from dotenv import load_dotenv
 from shapely.geometry import Point, box, mapping
 from shapely.ops import unary_union
+from sklearn.base import BaseEstimator
+from sklearn.linear_model import LogisticRegression
 from supabase import create_client
 
 load_dotenv()
@@ -28,6 +30,27 @@ WIB = timezone(timedelta(hours=7))
 BMKG_SLEEP_SEC = 1.1
 
 
+class PlattLogitCalibrator(BaseEstimator):
+    """Wajib ada di namespace __main__ agar joblib.load dapat memuat winner_model.joblib."""
+
+    def __init__(self, eps: float = 1e-6):
+        self.eps = eps
+
+    def _to_logit(self, probs: np.ndarray) -> np.ndarray:
+        p = np.clip(np.asarray(probs, dtype=float), self.eps, 1.0 - self.eps)
+        return np.log(p / (1.0 - p)).reshape(-1, 1)
+
+    def fit(self, probs: np.ndarray, y: np.ndarray):
+        X_logit = self._to_logit(probs)
+        self.lr_ = LogisticRegression(C=1.0, solver="lbfgs", random_state=42)
+        self.lr_.fit(X_logit, y)
+        return self
+
+    def transform(self, probs: np.ndarray) -> np.ndarray:
+        X_logit = self._to_logit(probs)
+        return self.lr_.predict_proba(X_logit)[:, 1]
+
+
 def flatten_cuaca(cuaca_raw) -> list:
     slots = []
     for item in cuaca_raw:
@@ -39,11 +62,12 @@ def flatten_cuaca(cuaca_raw) -> list:
 
 
 def classify_risk(prob: float) -> str:
-    if prob >= 0.85:
+    """Selaras dengan Decision Threshold (0.32) dan P99 Test Set (0.8211) LightGBM Plan B."""
+    if prob >= 0.78:
         return "Ekstrem"
-    if prob >= 0.70:
+    if prob >= 0.50:
         return "Tinggi"
-    if prob >= 0.40:
+    if prob >= 0.32:
         return "Sedang"
     return "Rendah"
 
@@ -85,7 +109,8 @@ def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
 
                 t_max = max(t_vals)
                 hu_min = min(hu_vals)
-                ws_max_ms = max(ws_vals) / 3.6
+                # Konversi km/jam -> m/s sekaligus koreksi ketinggian angin 10m BMKG ke 2m NASA POWER
+                ws_max_ms = (max(ws_vals) / 3.6) * 0.748
                 rain_mm = sum(tp_vals) if tp_vals else 0.0
 
                 es = 0.6108 * np.exp((17.27 * t_max) / (t_max + 237.3))
