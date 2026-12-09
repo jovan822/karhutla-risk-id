@@ -1,62 +1,21 @@
-import re
 import shutil
+import sys
 from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 import geopandas as gpd
 import pandas as pd
+
+from ml_utils import map_38_provinces
 
 GADM_GPKG = Path("data/raw/geo/gadm41_IDN.gpkg")
 PROVS_CSV = Path("data/processed/provinces_38.csv")
 ZONES_GEOJSON = Path("data/processed/monitoring_zones.geojson")
 
 FRONTEND_DATA_DIR = Path("frontend/public/data")
-
-PAPUA_SELATAN_KABS = {"merauke", "bovendigoel", "mappi", "asmat"}
-PAPUA_TENGAH_KABS = {
-    "nabire", "puncakjaya", "paniai", "mimika", "puncak", "dogiyai", "intanjaya", "deiyai"
-}
-PAPUA_PEGUNUNGAN_KABS = {
-    "jayawijaya", "pegununganbintang", "yahukimo", "tolikara",
-    "mamberamotengah", "yalimo", "lannyjaya", "nduga"
-}
-PAPUA_BARAT_DAYA_KABS = {
-    "sorong", "sorongselatan", "rajaampat", "tambrauw", "maybrat", "kotasorong"
-}
-PROV_NAME_FIX = {
-    "jakartaraya": "DKI Jakarta",
-    "yogyakarta": "DI Yogyakarta",
-    "bangkabelitung": "Kepulauan Bangka Belitung",
-}
-
-
-def norm_text(s: str) -> str:
-    if not isinstance(s, str):
-        return ""
-    s = s.lower().strip()
-    s = re.sub(r"^(kabupaten|kab\.?|kota)\s+", "", s)
-    return re.sub(r"[^a-z0-9]", "", s)
-
-
-def map_38_provinces(row) -> str:
-    p_raw = str(row["NAME_1"]).strip()
-    p_norm = norm_text(p_raw)
-    k_norm = norm_text(str(row["NAME_2"]))
-
-    if p_norm in PROV_NAME_FIX:
-        return PROV_NAME_FIX[p_norm]
-    if p_norm == "papua":
-        if k_norm in PAPUA_SELATAN_KABS:
-            return "Papua Selatan"
-        if k_norm in PAPUA_TENGAH_KABS:
-            return "Papua Tengah"
-        if k_norm in PAPUA_PEGUNUNGAN_KABS:
-            return "Papua Pegunungan"
-        return "Papua"
-    if p_norm == "papuabarat":
-        if k_norm in PAPUA_BARAT_DAYA_KABS:
-            return "Papua Barat Daya"
-        return "Papua Barat"
-    return p_raw
 
 
 def main():
@@ -81,7 +40,7 @@ def main():
     merged.to_file(out_prov, driver="GeoJSON")
     print(f"     Tersimpan: {out_prov} ({len(merged)} provinsi, {out_prov.stat().st_size / 1e6:.2f} MB)")
 
-    print("2/2. Menyalin GeoJSON 146 poligon kecamatan ke frontend/public/data/...")
+    print("2/2. Menyalin GeoJSON poligon kecamatan pantauan ke frontend/public/data/...")
     out_zones = FRONTEND_DATA_DIR / "monitoring_zones.geojson"
     shutil.copy2(ZONES_GEOJSON, out_zones)
     print(f"     Tersimpan: {out_zones} ({out_zones.stat().st_size / 1e6:.2f} MB)")

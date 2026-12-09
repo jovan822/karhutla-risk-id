@@ -1,9 +1,15 @@
 import io
+import json
 import os
+import sys
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 import geopandas as gpd
 import joblib
@@ -13,9 +19,9 @@ import requests
 from dotenv import load_dotenv
 from shapely.geometry import Point, box, mapping
 from shapely.ops import unary_union
-from sklearn.base import BaseEstimator
-from sklearn.linear_model import LogisticRegression
 from supabase import create_client
+
+from ml_utils import PlattLogitCalibrator, classify_risk, compute_vpd_kpa  # noqa: F401
 
 load_dotenv()
 
@@ -25,30 +31,26 @@ FIRMS_MAP_KEY = os.environ.get("FIRMS_MAP_KEY", "").strip()
 
 MODEL_PATH = Path("models/winner_model.joblib")
 ZONES_GEOJSON = Path("data/processed/monitoring_zones.geojson")
+PROVS_GEOJSON = Path("frontend/public/data/provinces_38.geojson")
+PROFILES_JSON = Path("data/processed/zone_spatial_profiles.json")
 
 WIB = timezone(timedelta(hours=7))
+WITA = timezone(timedelta(hours=8))
+WIT = timezone(timedelta(hours=9))
+
+WITA_PROV_CODES = {"51", "52", "53", "62", "63", "64", "65", "71", "72", "73", "74", "75", "76"}
+WIT_PROV_CODES = {"81", "82", "91", "92", "93", "94", "95", "96"}
+
 BMKG_SLEEP_SEC = 1.1
 
 
-class PlattLogitCalibrator(BaseEstimator):
-    """Wajib ada di namespace __main__ agar joblib.load dapat memuat winner_model.joblib."""
-
-    def __init__(self, eps: float = 1e-6):
-        self.eps = eps
-
-    def _to_logit(self, probs: np.ndarray) -> np.ndarray:
-        p = np.clip(np.asarray(probs, dtype=float), self.eps, 1.0 - self.eps)
-        return np.log(p / (1.0 - p)).reshape(-1, 1)
-
-    def fit(self, probs: np.ndarray, y: np.ndarray):
-        X_logit = self._to_logit(probs)
-        self.lr_ = LogisticRegression(C=1.0, solver="lbfgs", random_state=42)
-        self.lr_.fit(X_logit, y)
-        return self
-
-    def transform(self, probs: np.ndarray) -> np.ndarray:
-        X_logit = self._to_logit(probs)
-        return self.lr_.predict_proba(X_logit)[:, 1]
+def get_province_tz(province_id: str) -> timezone:
+    pid = str(province_id).zfill(2)
+    if pid in WIT_PROV_CODES:
+        return WIT
+    if pid in WITA_PROV_CODES:
+        return WITA
+    return WIB
 
 
 def flatten_cuaca(cuaca_raw) -> list:
@@ -61,19 +63,29 @@ def flatten_cuaca(cuaca_raw) -> list:
     return slots
 
 
-def classify_risk(prob: float) -> str:
-    """Selaras dengan Decision Threshold (0.32) dan P99 Test Set (0.8211) LightGBM Plan B."""
-    if prob >= 0.78:
-        return "Ekstrem"
-    if prob >= 0.50:
-        return "Tinggi"
-    if prob >= 0.32:
-        return "Sedang"
-    return "Rendah"
+def fetch_all_history_buffer(sb, cutoff_date: str) -> list[dict]:
+    """Menarik seluruh baris weather_history_buffer dengan paginasi (melewati limit 1000 baris PostgREST)."""
+    all_rows = []
+    page_size = 1000
+    offset = 0
+    while True:
+        resp = (
+            sb.table("weather_history_buffer")
+            .select("zone_id, obs_date, rain_mm, temp_max_c, humidity_min_pct")
+            .gte("obs_date", cutoff_date)
+            .order("obs_date", desc=False)
+            .range(offset, offset + page_size - 1)
+            .execute()
+        )
+        batch = resp.data or []
+        all_rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return all_rows
 
 
 def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
-    """Mengembalikan ringkasan cuaca per tanggal YYYY-MM-DD dari API BMKG."""
     url = f"https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4={adm4_code}"
     for attempt in range(1, 4):
         try:
@@ -109,19 +121,16 @@ def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
 
                 t_max = max(t_vals)
                 hu_min = min(hu_vals)
-                # Konversi km/jam -> m/s sekaligus koreksi ketinggian angin 10m BMKG ke 2m NASA POWER
                 ws_max_ms = (max(ws_vals) / 3.6) * 0.748
                 rain_mm = sum(tp_vals) if tp_vals else 0.0
-
-                es = 0.6108 * np.exp((17.27 * t_max) / (t_max + 237.3))
-                vpd = max(0.0, es * (1.0 - (hu_min / 100.0)))
+                vpd = compute_vpd_kpa(t_max, hu_min)
 
                 daily[tgl] = {
                     "temp_max_c": round(t_max, 2),
                     "humidity_min_pct": round(hu_min, 2),
                     "wind_speed_max_ms": round(ws_max_ms, 2),
                     "rain_mm": round(rain_mm, 2),
-                    "vpd_kpa": round(float(vpd), 4),
+                    "vpd_kpa": round(vpd, 4),
                 }
             return daily
         except Exception:
@@ -129,20 +138,42 @@ def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
     return {}
 
 
-def compute_streak_and_7d(past_rains: list, future_rains: list) -> list:
-    """Menghitung (rain_7d_mm, dry_streak_days) secara berantai untuk H+0, H+1, H+2."""
-    history = list(past_rains)
+def compute_chained_rolling_features(past_records: list[dict], future_weather: list[dict]) -> list[dict]:
+    """
+    Menghitung fitur memori kekeringan gambut & penguapan secara berantai untuk H+0, H+1, H+2:
+    rain_7d_mm, rain_14d_mm, rain_30d_mm, vpd_7d_mean, temp_7d_mean, dry_streak_days.
+    """
+    rains = [r["rain_mm"] for r in past_records]
+    temps = [r["temp_max_c"] for r in past_records]
+    vpds = [r["vpd_kpa"] for r in past_records]
+
     results = []
-    for r in future_rains:
-        history.append(r)
-        rain_7d = round(sum(history[-7:]), 2)
+    for w in future_weather:
+        rains.append(w["rain_mm"])
+        temps.append(w["temp_max_c"])
+        vpds.append(w["vpd_kpa"])
+
+        rain_7d = round(sum(rains[-7:]), 2)
+        rain_14d = round(sum(rains[-14:]), 2)
+        rain_30d = round(sum(rains[-30:]), 2)
+        vpd_7d = round(float(np.mean(vpds[-7:])), 4)
+        temp_7d = round(float(np.mean(temps[-7:])), 2)
+
         streak = 0
-        for val in reversed(history):
+        for val in reversed(rains):
             if val < 1.0:
                 streak += 1
             else:
                 break
-        results.append((rain_7d, streak))
+
+        results.append({
+            "rain_7d_mm": rain_7d,
+            "rain_14d_mm": rain_14d,
+            "rain_30d_mm": rain_30d,
+            "vpd_7d_mean": vpd_7d,
+            "temp_7d_mean": temp_7d,
+            "dry_streak_days": streak,
+        })
     return results
 
 
@@ -164,6 +195,7 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
     df = pd.read_csv(io.StringIO(text))
     df["confidence"] = df["confidence"].astype(str).str.strip().str.lower()
     df = df[df["confidence"].isin(["n", "h", "nominal", "high"])].copy()
+    df = df.drop_duplicates(subset=["latitude", "longitude", "acq_date", "acq_time"]).reset_index(drop=True)
 
     if df.empty:
         sb.table("active_hotspots").delete().neq("id", 0).execute()
@@ -171,7 +203,7 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
         print("  0 titik panas confidence nominal/high dalam 24 jam terakhir.")
         return
 
-    # Buat kotak piksel 375m x 375m (~0.00169 derajat setengah sisi)
+    df["pt_id"] = np.arange(len(df))
     half_deg = 0.00169
     pixel_polys = [
         box(lon - half_deg, lat - half_deg, lon + half_deg, lat + half_deg)
@@ -184,11 +216,31 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
     )
     pts_gdf["pixel_geom"] = pixel_polys
 
-    # Cocokkan ke zona pantauan / provinsi terdekat (buffer ~15 km)
-    zones_buf = zones_gdf[["zone_id", "province_id", "geometry"]].copy()
-    zones_buf["geometry"] = zones_buf["geometry"].buffer(0.13)
-    joined = gpd.sjoin(pts_gdf, zones_buf, how="inner", predicate="within")
-    joined = joined.drop_duplicates(subset=["latitude", "longitude", "acq_date", "acq_time"])
+    if PROVS_GEOJSON.exists():
+        provs_gdf = gpd.read_file(PROVS_GEOJSON)[["province_id", "geometry"]].copy()
+        provs_buf = provs_gdf.to_crs("+proj=cea")
+        provs_buf["geometry"] = provs_buf["geometry"].buffer(3000)
+        provs_buf = provs_buf.to_crs("EPSG:4326")
+
+        prov_joined = gpd.sjoin(pts_gdf, provs_buf, how="inner", predicate="within")
+        prov_joined = prov_joined.drop_duplicates(subset=["pt_id"]).copy()
+
+        zones_buf = zones_gdf[["zone_id", "geometry"]].to_crs("+proj=cea")
+        zones_buf["geometry"] = zones_buf["geometry"].buffer(15000)
+        zones_buf = zones_buf.to_crs("EPSG:4326")
+
+        zone_matches = gpd.sjoin(
+            prov_joined[["pt_id", "geometry"]], zones_buf, how="left", predicate="within"
+        ).drop_duplicates(subset=["pt_id"])
+        zone_map = dict(zip(zone_matches["pt_id"], zone_matches["zone_id"]))
+        prov_joined["zone_id"] = prov_joined["pt_id"].map(zone_map)
+        joined = prov_joined
+    else:
+        zones_buf = zones_gdf[["zone_id", "province_id", "geometry"]].to_crs("+proj=cea")
+        zones_buf["geometry"] = zones_buf["geometry"].buffer(15000)
+        zones_buf = zones_buf.to_crs("EPSG:4326")
+        joined = gpd.sjoin(pts_gdf, zones_buf, how="inner", predicate="within")
+        joined = joined.drop_duplicates(subset=["pt_id"])
 
     hotspot_rows = []
     polys_by_prov = defaultdict(list)
@@ -198,10 +250,11 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
         pgeom = r["pixel_geom"]
         polys_by_prov[pid].append(pgeom)
 
+        zid_val = r["zone_id"] if pd.notna(r.get("zone_id")) else None
         acq_dt = f"{r['acq_date']} {str(r['acq_time']).zfill(4)} UTC"
         hotspot_rows.append({
             "province_id": pid,
-            "zone_id": r["zone_id"],
+            "zone_id": zid_val,
             "lat": round(float(r["latitude"]), 5),
             "lon": round(float(r["longitude"]), 5),
             "confidence": str(r["confidence"]),
@@ -210,7 +263,6 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
             "pixel_geojson": mapping(pgeom),
         })
 
-    # Hitung luas unik pasca-geometric union per provinsi
     area_rows = []
     for pid, geom_list in polys_by_prov.items():
         merged = unary_union(geom_list)
@@ -232,13 +284,15 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
     if area_rows:
         sb.table("active_hotspot_areas").upsert(area_rows).execute()
 
-    print(f"  {len(hotspot_rows)} titik panas aktif & {len(area_rows)} ringkasan luas union tersimpan.")
+    print(f"  {len(hotspot_rows)} titik panas aktif & {len(area_rows)} ringkasan luas union provinsi tersimpan.")
 
 
 def main():
-    now_wib = datetime.now(WIB)
-    today_date = now_wib.date()
+    now_utc = datetime.now(timezone.utc)
+    now_wib = now_utc.astimezone(WIB)
+    today_wib = now_wib.date()
     is_afternoon_run = now_wib.hour >= 14
+
     print(f"=== CRON INFERENSI KARHUTLA ({now_wib.strftime('%Y-%m-%d %H:%M WIB')}) ===")
     print(f"Mode proteksi sore H+0: {'AKTIF' if is_afternoon_run else 'NONAKTIF (Cron Pagi)'}")
 
@@ -247,59 +301,71 @@ def main():
     base_model = artifact["base_model"]
     calibrator = artifact["calibrator"]
     feature_cols = artifact["features"]
+    decision_threshold = float(artifact.get("threshold", 0.22))
+    print(
+        f"Model aktif: {artifact.get('model_name')} [{artifact.get('scenario')}] | "
+        f"Threshold: {decision_threshold}"
+    )
+
+    spatial_profiles = {}
+    if PROFILES_JSON.exists():
+        spatial_profiles = json.loads(PROFILES_JSON.read_text(encoding="utf-8"))
 
     zones_resp = sb.table("monitoring_zones").select("*").execute()
     zones = zones_resp.data
     print(f"Memuat {len(zones)} zona pantauan dari Supabase...")
 
-    # Ambil riwayat hujan 14 hari terakhir per zona
-    cutoff_date = (today_date - timedelta(days=14)).isoformat()
-    hist_resp = (
-        sb.table("weather_history_buffer")
-        .select("zone_id, obs_date, rain_mm")
-        .gte("obs_date", cutoff_date)
-        .lt("obs_date", today_date.isoformat())
-        .order("obs_date", desc=False)
-        .execute()
-    )
-    past_rain_map = defaultdict(list)
-    for row in hist_resp.data:
-        past_rain_map[row["zone_id"]].append(float(row["rain_mm"]))
+    # Tarik riwayat 35 hari penuh dengan paginasi agar fitur rain_30d_mm akurat untuk semua 146 zona
+    cutoff_date = (today_wib - timedelta(days=35)).isoformat()
+    hist_rows = fetch_all_history_buffer(sb, cutoff_date)
+    print(f"Memuat {len(hist_rows):,} baris histori cuaca (35 hari terakhir) dari Supabase...")
 
-    # Ambil prediksi H+0 pagi jika sekarang adalah cron sore
+    raw_hist_map = defaultdict(list)
+    for row in hist_rows:
+        t_c = float(row.get("temp_max_c") or 31.0)
+        rh_p = float(row.get("humidity_min_pct") or 65.0)
+        r_mm = float(row.get("rain_mm") or 0.0)
+        raw_hist_map[row["zone_id"]].append({
+            "obs_date": row["obs_date"],
+            "rain_mm": r_mm,
+            "temp_max_c": t_c,
+            "vpd_kpa": compute_vpd_kpa(t_c, rh_p),
+        })
+
     morning_h0_map = {}
     if is_afternoon_run:
         h0_resp = (
             sb.table("daily_predictions")
             .select("*")
             .eq("horizon", 0)
-            .eq("forecast_date", today_date.isoformat())
+            .gte("forecast_date", today_wib.isoformat())
             .execute()
         )
-        morning_h0_map = {r["zone_id"]: r for r in h0_resp.data}
+        morning_h0_map = {(r["zone_id"], r["forecast_date"]): r for r in h0_resp.data}
 
     session = requests.Session()
-    session.headers.update({"User-Agent": "KarhutlaRisk-DailyCron/1.0"})
+    session.headers.update({"User-Agent": "KarhutlaRisk-DailyCron/2.0"})
 
-    feature_rows = []
-    meta_rows = []
-    today_buffer_updates = []
+    feature_rows, meta_rows, today_buffer_updates = [], [], []
 
     for idx, z in enumerate(zones, start=1):
         zid = z["zone_id"]
+        local_tz = get_province_tz(z["province_id"])
+        local_today = now_utc.astimezone(local_tz).date()
+        local_is_afternoon = now_utc.astimezone(local_tz).hour >= 14
+
         daily_bmkg = fetch_bmkg_forecast(session, z["adm4_code"])
         if not daily_bmkg:
             continue
 
         horizon_items = []
         for h in [0, 1, 2]:
-            target_d = today_date + timedelta(days=h)
+            target_d = local_today + timedelta(days=h)
             d_str = target_d.isoformat()
             w = daily_bmkg.get(d_str)
 
-            # Proteksi H+0 saat cron sore: pertahankan puncak siang dari cron pagi
-            if h == 0 and is_afternoon_run and zid in morning_h0_map:
-                m0 = morning_h0_map[zid]
+            if h == 0 and local_is_afternoon and (zid, d_str) in morning_h0_map:
+                m0 = morning_h0_map[(zid, d_str)]
                 w = {
                     "temp_max_c": float(m0["temp_max_c"]),
                     "humidity_min_pct": float(m0["humidity_min_pct"]),
@@ -314,23 +380,42 @@ def main():
         if not horizon_items:
             continue
 
-        past_rains = past_rain_map.get(zid, [0.0] * 7)
-        future_rains = [item[2]["rain_mm"] for item in horizon_items]
-        chained_drought = compute_streak_and_7d(past_rains, future_rains)
+        past_records = [
+            rec for rec in raw_hist_map.get(zid, []) if rec["obs_date"] < local_today.isoformat()
+        ]
+        if not past_records:
+            past_records = [{"rain_mm": 0.0, "temp_max_c": 31.0, "vpd_kpa": 1.5}] * 7
 
-        for (h, target_d, w), (rain_7d, streak) in zip(horizon_items, chained_drought):
+        future_weather = [item[2] for item in horizon_items]
+        chained_feats = compute_chained_rolling_features(past_records, future_weather)
+
+        z_prof = spatial_profiles.get(zid, {})
+        hist_dens = float(z_prof.get("hist_fire_density", z["hist_fire_density"]))
+        hist_day_rate = float(z_prof.get("hist_fire_day_rate", hist_dens))
+        month_rate_map = z_prof.get("month_fire_rate", {})
+
+        for (h, target_d, w), roll in zip(horizon_items, chained_feats):
             m = target_d.month
+            zm_rate = float(month_rate_map.get(str(m), 0.02))
+
             feat_dict = {
                 "temp_max_c": w["temp_max_c"],
                 "humidity_min_pct": w["humidity_min_pct"],
                 "wind_speed_max_ms": w["wind_speed_max_ms"],
                 "rain_mm": w["rain_mm"],
                 "vpd_kpa": w["vpd_kpa"],
-                "rain_7d_mm": rain_7d,
-                "dry_streak_days": streak,
+                "rain_7d_mm": roll["rain_7d_mm"],
+                "rain_14d_mm": roll["rain_14d_mm"],
+                "rain_30d_mm": roll["rain_30d_mm"],
+                "vpd_7d_mean": roll["vpd_7d_mean"],
+                "temp_7d_mean": roll["temp_7d_mean"],
+                "dry_streak_days": roll["dry_streak_days"],
                 "month_sin": float(np.sin(2.0 * np.pi * m / 12.0)),
                 "month_cos": float(np.cos(2.0 * np.pi * m / 12.0)),
-                "hist_fire_density": float(z["hist_fire_density"]),
+                "hist_fire_density": hist_dens,
+                "hist_fire_day_rate": hist_day_rate,
+                "zone_month_fire_rate": zm_rate,
+                "drought_exposure": round(roll["vpd_7d_mean"] * hist_dens, 6),
                 "area_km2": float(z["area_km2"]),
             }
             feature_rows.append([feat_dict[col] for col in feature_cols])
@@ -361,7 +446,7 @@ def main():
                 "forecast_date": fdate,
                 "horizon": h,
                 "prob_calibrated": p_val,
-                "risk_category": classify_risk(p_val),
+                "risk_category": classify_risk(p_val, threshold=decision_threshold),
                 "temp_max_c": fdict["temp_max_c"],
                 "humidity_min_pct": fdict["humidity_min_pct"],
                 "wind_speed_max_ms": fdict["wind_speed_max_ms"],
@@ -378,9 +463,17 @@ def main():
 
     if today_buffer_updates:
         sb.table("weather_history_buffer").upsert(today_buffer_updates).execute()
+        # Pertahankan histori 45 hari agar jendela rain_30d_mm selalu utuh
+        sb.table("weather_history_buffer").delete().lt(
+            "obs_date", (today_wib - timedelta(days=45)).isoformat()
+        ).execute()
 
-    zones_gdf = gpd.read_file(ZONES_GEOJSON)
-    sync_active_hotspots(sb, zones_gdf, now_wib)
+    try:
+        zones_gdf = gpd.read_file(ZONES_GEOJSON)
+        sync_active_hotspots(sb, zones_gdf, now_wib)
+    except Exception as exc:
+        print(f"[WARN FIRMS] Sinkronisasi titik panas aktif gagal, prediksi cuaca tetap aman: {exc}")
+
     print("=== PIPELINE CRON SELESAI ===")
 
 
