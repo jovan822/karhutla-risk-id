@@ -19,6 +19,7 @@ import {
   formatDateTimeWib,
   formatPercent,
   getRiskStyle,
+  getRiskThresholds,
   normalizeProvId,
 } from './utils/riskHelpers'
 
@@ -61,7 +62,12 @@ export default function App() {
       ] = await Promise.all([
         supabase.from('provinces').select('*').order('name'),
         supabase.from('monitoring_zones').select('*'),
-        supabase.from('daily_predictions').select('*'),
+        supabase
+          .from('daily_predictions')
+          .select('*')
+          .order('forecast_date', { ascending: false })
+          .order('updated_at', { ascending: false })
+          .limit(1000),
         supabase.from('active_hotspots').select('*').limit(3000),
         supabase.from('active_hotspot_areas').select('*'),
         supabase.from('model_evaluations').select('*').order('id'),
@@ -85,9 +91,18 @@ export default function App() {
         zoneGeoResp.json(),
       ])
 
+      // Ambil baris tanggal terbaru per (zone_id, horizon) agar aman lintas WIB/WITA/WIT
+      const latestPredMap = new Map()
+      for (const row of predRes.data || []) {
+        const key = `${row.zone_id}_${row.horizon}`
+        if (!latestPredMap.has(key)) {
+          latestPredMap.set(key, row)
+        }
+      }
+
       setProvinces(provRes.data || [])
       setZones(zoneRes.data || [])
-      setPredictions(predRes.data || [])
+      setPredictions(Array.from(latestPredMap.values()))
       setActiveHotspots(hsRes.data || [])
       setHotspotAreas(hsAreaRes.data || [])
       setEvaluations(evalRes.data || [])
@@ -107,6 +122,21 @@ export default function App() {
     loadAllData()
   }, [loadAllData])
 
+  const winnerModel = useMemo(
+    () => evaluations.find((m) => m.is_active) || evaluations[0] || null,
+    [evaluations]
+  )
+
+  const activeThreshold = useMemo(
+    () => Number(winnerModel?.decision_threshold ?? 0.22),
+    [winnerModel]
+  )
+
+  const riskThresholds = useMemo(
+    () => getRiskThresholds(activeThreshold),
+    [activeThreshold]
+  )
+
   const provinceSummaries = useMemo(
     () =>
       buildProvinceSummaries(
@@ -114,9 +144,10 @@ export default function App() {
         zones,
         predictions,
         hotspotAreas,
-        horizon
+        horizon,
+        activeThreshold
       ),
-    [provinces, zones, predictions, hotspotAreas, horizon]
+    [provinces, zones, predictions, hotspotAreas, horizon, activeThreshold]
   )
 
   const topRiskProvinces = useMemo(() => {
@@ -134,11 +165,6 @@ export default function App() {
     )
     return latest || null
   }, [predictions])
-
-  const winnerModel = useMemo(
-    () => evaluations.find((m) => m.is_active) || null,
-    [evaluations]
-  )
 
   const handleSelectProvince = useCallback(
     (pid) => {
@@ -173,6 +199,10 @@ export default function App() {
   const selectedProvince = selectedProvinceId
     ? provinceSummaries.get(selectedProvinceId) || null
     : null
+
+  const pctSedang = Math.round(riskThresholds.sedang * 100)
+  const pctTinggi = Math.round(riskThresholds.tinggi * 100)
+  const pctEkstrem = Math.round(riskThresholds.ekstrem * 100)
 
   if (loading) {
     return (
@@ -214,6 +244,7 @@ export default function App() {
         zones={zones}
         predictions={predictions}
         activeHotspots={activeHotspots}
+        activeThreshold={activeThreshold}
         horizon={horizon}
         showHeatmap={showHeatmap}
         showHotspots={showHotspots}
@@ -355,7 +386,7 @@ export default function App() {
             </div>
           ) : (
             topRiskProvinces.map((p, idx) => {
-              const st = getRiskStyle(p.maxProb, false)
+              const st = getRiskStyle(p.maxProb, false, activeThreshold)
               return (
                 <button
                   key={p.province_id}
@@ -394,20 +425,20 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Legenda Risiko (Kiri Bawah di samping kontrol Zoom) */}
+      {/* Legenda Risiko Dinamis (Kiri Bawah di samping kontrol Zoom) */}
       <div className="fixed bottom-3 left-14 z-[1050] hidden items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-200 shadow-lg backdrop-blur-md md:flex">
         <span className="font-semibold text-slate-400">Risiko:</span>
         <span className="flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> Rendah (&lt;40%)
+          <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> Rendah (&lt;{pctSedang}%)
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-yellow-400" /> Sedang (40–69%)
+          <span className="h-2.5 w-2.5 rounded-full bg-yellow-400" /> Sedang ({pctSedang}–{pctTinggi - 1}%)
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-orange-500" /> Tinggi (70–84%)
+          <span className="h-2.5 w-2.5 rounded-full bg-orange-500" /> Tinggi ({pctTinggi}–{pctEkstrem - 1}%)
         </span>
         <span className="flex items-center gap-1.5">
-          <span className="h-2.5 w-2.5 rounded-full bg-red-600" /> Ekstrem (≥85%)
+          <span className="h-2.5 w-2.5 rounded-full bg-red-600" /> Ekstrem (≥{pctEkstrem}%)
         </span>
         <span className="flex items-center gap-1.5 border-l border-slate-700 pl-3 text-slate-400">
           <span className="h-2.5 w-2.5 rounded-full bg-slate-500" /> Urban Mask
@@ -420,6 +451,7 @@ export default function App() {
         selectedZone={selectedZone}
         predictions={predictions}
         activeHotspots={activeHotspots}
+        activeThreshold={activeThreshold}
         horizon={horizon}
         onSelectHorizon={setHorizon}
         onSelectZone={handleSelectZone}

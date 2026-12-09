@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
-import { formatPercent, getRiskStyle, normalizeProvId } from '../utils/riskHelpers'
+import {
+  formatPercent,
+  getRiskStyle,
+  getRiskThresholds,
+  normalizeProvId,
+} from '../utils/riskHelpers'
 
 const INDONESIA_CENTER = [-2.2, 118.0]
 const INDONESIA_ZOOM = 5
@@ -8,12 +13,14 @@ const INDONESIA_ZOOM = 5
 const BASEMAPS = {
   dark: {
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}',
-    labelUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
+    labelUrl:
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}',
     attribution: '&copy; Esri, HERE, Garmin, &copy; OpenStreetMap contributors',
   },
   satellite: {
     url: 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
-    labelUrl: 'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+    labelUrl:
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
     attribution: '&copy; Esri World Imagery',
   },
 }
@@ -25,6 +32,7 @@ export default function MapView({
   zones,
   predictions,
   activeHotspots,
+  activeThreshold = 0.22,
   horizon,
   showHeatmap,
   showHotspots,
@@ -134,7 +142,7 @@ export default function MapView({
         const pid = normalizeProvId(feature.properties.province_id)
         const summary = provinceSummaries.get(pid)
         const isUrban = Boolean(summary?.is_urban_masked || feature.properties.is_urban_masked)
-        const st = getRiskStyle(summary?.maxProb ?? null, isUrban)
+        const st = getRiskStyle(summary?.maxProb ?? null, isUrban, activeThreshold)
         const isSelected = selectedProvinceId === pid
 
         return {
@@ -177,9 +185,17 @@ export default function MapView({
     }).addTo(map)
 
     provLayerRef.current = layer
-  }, [provincesGeo, provinceSummaries, horizon, selectedProvinceId, zoomLevel, onSelectProvince])
+  }, [
+    provincesGeo,
+    provinceSummaries,
+    activeThreshold,
+    horizon,
+    selectedProvinceId,
+    zoomLevel,
+    onSelectProvince,
+  ])
 
-  // 4. Layer Zoom-In Progresif: Poligon 146 Kecamatan + Label Nama (muncul saat zoom >= 7)
+  // 4. Layer Zoom-In Progresif: Poligon Kecamatan + Label Nama (muncul saat zoom >= 7)
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
@@ -203,7 +219,7 @@ export default function MapView({
       style: (feature) => {
         const zid = feature.properties.zone_id
         const pred = predByZone.get(zid)
-        const st = getRiskStyle(pred?.prob_calibrated ?? null, false)
+        const st = getRiskStyle(pred?.prob_calibrated ?? null, false, activeThreshold)
         const isPicked = selectedZone?.zone_id === zid
 
         return {
@@ -217,7 +233,7 @@ export default function MapView({
         const zid = feature.properties.zone_id
         const zMeta = zoneMetaById.get(zid) || feature.properties
         const pred = predByZone.get(zid)
-        const st = getRiskStyle(pred?.prob_calibrated ?? null, false)
+        const st = getRiskStyle(pred?.prob_calibrated ?? null, false, activeThreshold)
 
         fLayer.bindTooltip(
           `<div style="font-size:12px;line-height:1.4">
@@ -233,7 +249,6 @@ export default function MapView({
           if (zMeta) onSelectZone(zMeta)
         })
 
-        // Label nama kecamatan langsung di atas poligon
         const lat = Number(zMeta.lat)
         const lon = Number(zMeta.lon)
         const center =
@@ -259,9 +274,9 @@ export default function MapView({
     polyLayer.addTo(group)
     group.addTo(map)
     zoneLayerRef.current = group
-  }, [zonesGeo, zones, predictions, horizon, zoomLevel, selectedZone, onSelectZone])
+  }, [zonesGeo, zones, predictions, activeThreshold, horizon, zoomLevel, selectedZone, onSelectZone])
 
-  // 5. Layer Heatmap (leaflet.heat)
+  // 5. Layer Heatmap (leaflet.heat) dengan skala gradien selaras threshold dinamis
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
@@ -282,27 +297,33 @@ export default function MapView({
     for (const z of zones) {
       const pred = predByZone.get(z.zone_id)
       if (!pred) continue
-      const intensity = Math.max(0.15, Number(pred.prob_calibrated))
+      const intensity = Math.max(0.12, Number(pred.prob_calibrated))
       heatPoints.push([Number(z.lat), Number(z.lon), intensity])
     }
 
     if (heatPoints.length > 0) {
+      const t = getRiskThresholds(activeThreshold)
+      const stopLow = Math.max(0.1, Number((t.sedang * 0.6).toFixed(2)))
+      const stopMid = Math.max(stopLow + 0.08, Math.min(0.65, t.sedang))
+      const stopHigh = Math.max(stopMid + 0.12, Math.min(0.85, t.tinggi))
+      const stopExt = Math.max(stopHigh + 0.1, Math.min(1.0, t.ekstrem))
+
       heatLayerRef.current = L.heatLayer(heatPoints, {
         radius: 34,
         blur: 24,
         maxZoom: 9,
         max: 1.0,
         gradient: {
-          0.25: '#22c55e',
-          0.5: '#eab308',
-          0.75: '#f97316',
-          1.0: '#ef4444',
+          [stopLow]: '#22c55e',
+          [stopMid]: '#eab308',
+          [stopHigh]: '#f97316',
+          [stopExt]: '#ef4444',
         },
       }).addTo(map)
     }
-  }, [showHeatmap, heatReady, zones, predictions, horizon])
+  }, [showHeatmap, heatReady, zones, predictions, activeThreshold, horizon])
 
-  // 6. Layer Titik Panas Aktif 24 Jam NASA FIRMS (Kotak Piksel 375m x 375m + Marker)
+  // 6. Layer Titik Panas Aktif 24 Jam NASA FIRMS (null-safe untuk zone_id = null)
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
@@ -313,6 +334,16 @@ export default function MapView({
     }
 
     if (!showHotspots || !activeHotspots || activeHotspots.length === 0) return
+
+    const zoneMetaById = new Map(zones.map((z) => [z.zone_id, z]))
+    const getHotspotLocation = (h) => {
+      const zMeta = h.zone_id ? zoneMetaById.get(h.zone_id) : null
+      if (zMeta) return `Kec. ${zMeta.kecamatan_name}, ${zMeta.kabupaten_name}`
+      const provSummary = provinceSummaries.get(normalizeProvId(h.province_id))
+      return provSummary
+        ? `${provSummary.name} (Luar Zona Sentinel)`
+        : 'Area Provinsi (Luar Zona Sentinel)'
+    }
 
     const group = L.layerGroup()
 
@@ -335,8 +366,9 @@ export default function MapView({
         onEachFeature: (feat, fLayer) => {
           const h = feat.properties
           fLayer.bindTooltip(
-            `<div style="font-size:11px">
+            `<div style="font-size:11px;line-height:1.4">
               <strong>Piksel Api VIIRS 375m</strong><br/>
+              Lokasi: ${getHotspotLocation(h)}<br/>
               Confidence: ${String(h.confidence).toUpperCase()}<br/>
               FRP: ${h.frp ?? '—'} MW<br/>
               Waktu: ${h.acq_datetime}
@@ -354,7 +386,7 @@ export default function MapView({
           fillOpacity: 0.9,
         })
           .bindTooltip(
-            `Titik Panas VIIRS (${String(h.confidence).toUpperCase()}) • FRP ${h.frp ?? '—'} MW`
+            `${getHotspotLocation(h)} • VIIRS (${String(h.confidence).toUpperCase()}) • FRP ${h.frp ?? '—'} MW`
           )
           .addTo(group)
       }
@@ -362,7 +394,7 @@ export default function MapView({
 
     group.addTo(map)
     hotspotLayerRef.current = group
-  }, [showHotspots, activeHotspots, zoomLevel])
+  }, [showHotspots, activeHotspots, zones, provinceSummaries, zoomLevel])
 
   // 7. Navigasi kamera saat pengguna memilih dari SearchBar atau Panel Detail
   useEffect(() => {

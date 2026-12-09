@@ -12,7 +12,12 @@ import {
   Wind,
   X,
 } from 'lucide-react'
-import { formatDateId, formatPercent, getRiskStyle } from '../utils/riskHelpers'
+import {
+  formatDateId,
+  formatPercent,
+  getRiskStyle,
+  normalizeProvId,
+} from '../utils/riskHelpers'
 
 function MetricCard({ icon: Icon, label, value, sub, accent = 'text-slate-200' }) {
   return (
@@ -32,6 +37,7 @@ export default function DetailPanel({
   selectedZone,
   predictions,
   activeHotspots,
+  activeThreshold = 0.22,
   horizon,
   onSelectHorizon,
   onSelectZone,
@@ -61,11 +67,13 @@ export default function DetailPanel({
   const displayProb = isZoneView
     ? currentPred?.prob_calibrated ?? null
     : prov?.maxProb ?? null
-  const riskStyle = getRiskStyle(displayProb, isUrban)
+  const riskStyle = getRiskStyle(displayProb, isUrban, activeThreshold)
 
   const zoneHotspots = isZoneView
-    ? activeHotspots.filter((h) => h.zone_id === selectedZone.zone_id)
-    : activeHotspots.filter((h) => h.province_id === prov?.province_id)
+    ? activeHotspots.filter((h) => Boolean(h.zone_id) && h.zone_id === selectedZone.zone_id)
+    : activeHotspots.filter(
+        (h) => normalizeProvId(h.province_id) === normalizeProvId(prov?.province_id)
+      )
 
   return (
     <aside className="fixed bottom-3 right-3 top-20 z-[1150] flex w-[360px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-950/95 shadow-2xl backdrop-blur-xl">
@@ -181,7 +189,7 @@ export default function DetailPanel({
             </div>
             <div className="grid grid-cols-3 gap-2">
               {zoneHorizons.map(({ horizon: h, data }) => {
-                const st = getRiskStyle(data?.prob_calibrated ?? null, false)
+                const st = getRiskStyle(data?.prob_calibrated ?? null, false, activeThreshold)
                 const isSelected = Number(horizon) === h
                 return (
                   <button
@@ -217,7 +225,7 @@ export default function DetailPanel({
         {!isUrban && currentPred && (
           <div>
             <div className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              Parameter Cuaca & Kekeringan (BMKG)
+              Parameter Cuaca &amp; Kekeringan (BMKG)
             </div>
             <div className="grid grid-cols-2 gap-2">
               <MetricCard
@@ -234,7 +242,7 @@ export default function DetailPanel({
               />
               <MetricCard
                 icon={Wind}
-                label="Angin Maksimum"
+                label="Angin 2m (FAO-56)"
                 value={`${Number(currentPred.wind_speed_max_ms).toFixed(1)} m/s`}
                 sub={`${(Number(currentPred.wind_speed_max_ms) * 3.6).toFixed(1)} km/jam`}
               />
@@ -276,13 +284,13 @@ export default function DetailPanel({
             </p>
           ) : (
             <div className="mt-2.5 grid grid-cols-2 gap-2">
-              <div className="rounded-lg bg-red-950/40 p-2.5 border border-red-500/20">
+              <div className="rounded-lg border border-red-500/20 bg-red-950/40 p-2.5">
                 <div className="text-[11px] text-red-300/80">Jumlah Piksel VIIRS</div>
                 <div className="mt-0.5 text-lg font-bold text-red-300">
                   {isZoneView ? zoneHotspots.length : prov.hotspotCount} titik
                 </div>
               </div>
-              <div className="rounded-lg bg-orange-950/40 p-2.5 border border-orange-500/20">
+              <div className="rounded-lg border border-orange-500/20 bg-orange-950/40 p-2.5">
                 <div className="text-[11px] text-orange-300/80">Luas Unik (Union)</div>
                 <div className="mt-0.5 text-lg font-bold text-orange-300">
                   {isZoneView
@@ -311,7 +319,7 @@ export default function DetailPanel({
             <div className="space-y-1.5">
               {prov.zones.map((z) => {
                 const prob = z.prediction?.prob_calibrated ?? null
-                const st = getRiskStyle(prob, false)
+                const st = getRiskStyle(prob, false, activeThreshold)
                 return (
                   <button
                     key={z.zone_id}
@@ -344,14 +352,16 @@ export default function DetailPanel({
 
         {/* Metadata Spasial Kecamatan (Khusus tampilan Kecamatan) */}
         {isZoneView && (
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs text-slate-400 space-y-1">
+          <div className="space-y-1 rounded-xl border border-slate-800 bg-slate-900/60 p-3 text-xs text-slate-400">
             <div className="flex justify-between">
               <span>Kode Wilayah BMKG (adm4)</span>
               <span className="font-mono text-slate-200">{selectedZone.adm4_code}</span>
             </div>
             <div className="flex justify-between">
               <span>Luas Kecamatan</span>
-              <span className="text-slate-200">{Number(selectedZone.area_km2).toFixed(1)} km²</span>
+              <span className="text-slate-200">
+                {Number(selectedZone.area_km2).toFixed(1)} km²
+              </span>
             </div>
             <div className="flex justify-between">
               <span>Riwayat Api (2013–2022)</span>

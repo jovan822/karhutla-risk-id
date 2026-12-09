@@ -3,15 +3,28 @@ export function normalizeProvId(id) {
   return String(id).trim().padStart(2, '0')
 }
 
-export function classifyRisk(prob) {
-  if (prob === null || prob === undefined || Number.isNaN(prob)) return 'Tidak Tersedia'
-  if (prob >= 0.85) return 'Ekstrem'
-  if (prob >= 0.70) return 'Tinggi'
-  if (prob >= 0.40) return 'Sedang'
+export function getRiskThresholds(decisionThreshold = 0.22) {
+  const parsed = Number(decisionThreshold)
+  const base = Number.isFinite(parsed) && parsed > 0 ? parsed : 0.22
+  const sedang = Number(base.toFixed(2))
+  const tinggi = Math.max(Number((sedang + 0.22).toFixed(2)), 0.45)
+  const ekstrem = Math.max(Number((tinggi + 0.25).toFixed(2)), 0.72)
+  return { sedang, tinggi, ekstrem }
+}
+
+export function classifyRisk(prob, decisionThreshold = 0.22) {
+  if (prob === null || prob === undefined || Number.isNaN(Number(prob))) {
+    return 'Menunggu Data'
+  }
+  const p = Number(prob)
+  const { sedang, tinggi, ekstrem } = getRiskThresholds(decisionThreshold)
+  if (p >= ekstrem) return 'Ekstrem'
+  if (p >= tinggi) return 'Tinggi'
+  if (p >= sedang) return 'Sedang'
   return 'Rendah'
 }
 
-export function getRiskStyle(prob, isUrbanMasked = false) {
+export function getRiskStyle(prob, isUrbanMasked = false, decisionThreshold = 0.22) {
   if (isUrbanMasked) {
     return {
       label: 'Zona Perkotaan',
@@ -21,7 +34,7 @@ export function getRiskStyle(prob, isUrbanMasked = false) {
       dot: 'bg-slate-400',
     }
   }
-  if (prob === null || prob === undefined || Number.isNaN(prob)) {
+  if (prob === null || prob === undefined || Number.isNaN(Number(prob))) {
     return {
       label: 'Menunggu Data',
       fill: '#334155',
@@ -30,7 +43,11 @@ export function getRiskStyle(prob, isUrbanMasked = false) {
       dot: 'bg-slate-500',
     }
   }
-  if (prob >= 0.85) {
+
+  const p = Number(prob)
+  const { sedang, tinggi, ekstrem } = getRiskThresholds(decisionThreshold)
+
+  if (p >= ekstrem) {
     return {
       label: 'Ekstrem',
       fill: '#dc2626',
@@ -39,7 +56,7 @@ export function getRiskStyle(prob, isUrbanMasked = false) {
       dot: 'bg-red-500',
     }
   }
-  if (prob >= 0.70) {
+  if (p >= tinggi) {
     return {
       label: 'Tinggi',
       fill: '#ea580c',
@@ -48,7 +65,7 @@ export function getRiskStyle(prob, isUrbanMasked = false) {
       dot: 'bg-orange-500',
     }
   }
-  if (prob >= 0.40) {
+  if (p >= sedang) {
     return {
       label: 'Sedang',
       fill: '#eab308',
@@ -103,6 +120,14 @@ export function formatDateTimeWib(isoStr) {
   }
 }
 
+export const SPATIAL_PLAN_B_FEATURES = new Set([
+  'area_km2',
+  'hist_fire_density',
+  'hist_fire_day_rate',
+  'zone_month_fire_rate',
+  'drought_exposure',
+])
+
 export const FEATURE_LABELS = {
   temp_max_c: 'Suhu Maksimum (°C)',
   humidity_min_pct: 'Kelembapan Minimum (%)',
@@ -110,21 +135,37 @@ export const FEATURE_LABELS = {
   rain_mm: 'Curah Hujan Harian (mm)',
   vpd_kpa: 'Defisit Tekanan Uap / VPD (kPa)',
   rain_7d_mm: 'Akumulasi Hujan 7 Hari (mm)',
+  rain_14d_mm: 'Akumulasi Hujan 14 Hari (mm)',
+  rain_30d_mm: 'Akumulasi Hujan 30 Hari / Gambut (mm)',
+  vpd_7d_mean: 'Rata-rata VPD 7 Hari (kPa)',
+  temp_7d_mean: 'Rata-rata Suhu Maks 7 Hari (°C)',
   dry_streak_days: 'Rentetan Hari Kering (hari)',
-  month_sin: 'Siklus Musiman (Sin)',
-  month_cos: 'Siklus Musiman (Cos)',
-  hist_fire_density: 'Kepadatan Api Historis (2013–2022)',
+  month_sin: 'Siklus Musim (Sinus)',
+  month_cos: 'Siklus Musim (Kosinus)',
   area_km2: 'Luas Wilayah Kecamatan (km²)',
+  hist_fire_density: 'Densitas Hotspot Historis (13–22)',
+  hist_fire_day_rate: 'Frekuensi Hari Kebakaran Historis',
+  zone_month_fire_rate: 'Kerawanan Musiman Zona (Bulanan)',
+  drought_exposure: 'Indeks Paparan Kekeringan (VPD × Densitas)',
 }
 
 /**
  * Mengagregasi prediksi level kecamatan menjadi ringkasan per provinsi
  * menggunakan pendekatan konservatif (risiko maksimum zona dalam provinsi).
  */
-export function buildProvinceSummaries(provinces, zones, predictions, hotspotAreas, horizon) {
+export function buildProvinceSummaries(
+  provinces,
+  zones,
+  predictions,
+  hotspotAreas,
+  horizon,
+  decisionThreshold = 0.22
+) {
   const predByZone = new Map()
   for (const p of predictions) {
-    if (Number(p.horizon) === Number(horizon)) {
+    if (Number(p.horizon) !== Number(horizon)) continue
+    const existing = predByZone.get(p.zone_id)
+    if (!existing || String(p.forecast_date || '') > String(existing.forecast_date || '')) {
       predByZone.set(p.zone_id, p)
     }
   }
@@ -180,7 +221,9 @@ export function buildProvinceSummaries(provinces, zones, predictions, hotspotAre
       maxProb,
       avgProb,
       peakZone,
-      riskCategory: prov.is_urban_masked ? 'Zona Perkotaan' : classifyRisk(maxProb),
+      riskCategory: prov.is_urban_masked
+        ? 'Zona Perkotaan'
+        : classifyRisk(maxProb, decisionThreshold),
       hotspotCount: hsArea.hotspot_count || 0,
       unionAreaKm2: hsArea.union_area_km2 || 0,
       unionAreaHa: hsArea.union_area_ha || 0,

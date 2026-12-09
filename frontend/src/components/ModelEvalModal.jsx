@@ -1,6 +1,18 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Award, BarChart3, CheckCircle2, X } from 'lucide-react'
-import { FEATURE_LABELS, formatPercent } from '../utils/riskHelpers'
+import {
+  FEATURE_LABELS,
+  SPATIAL_PLAN_B_FEATURES,
+  formatPercent,
+} from '../utils/riskHelpers'
+
+function computeF15(precision, recall) {
+  const p = Number(precision) || 0
+  const r = Number(recall) || 0
+  const beta2 = 2.25 // 1.5^2
+  const denom = beta2 * p + r
+  return denom > 0 ? ((1 + beta2) * p * r) / denom : 0
+}
 
 export default function ModelEvalModal({ open, onClose, evaluations }) {
   const activeWinner = useMemo(
@@ -10,10 +22,10 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
   const [selectedId, setSelectedId] = useState(null)
 
   useEffect(() => {
-    if (activeWinner && !selectedId) {
+    if (activeWinner && (!selectedId || !evaluations.some((m) => m.id === selectedId))) {
       setSelectedId(activeWinner.id)
     }
-  }, [activeWinner, selectedId])
+  }, [activeWinner, evaluations, selectedId])
 
   if (!open) return null
 
@@ -21,13 +33,26 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
     evaluations.find((m) => m.id === selectedId) || activeWinner || null
 
   const cm = inspected?.confusion_matrix_json || { tn: 0, fp: 0, fn: 0, tp: 0 }
+  const winnerCm = activeWinner?.confusion_matrix_json || cm
+  const totalTestSamples =
+    Number(winnerCm.tn || 0) +
+    Number(winnerCm.fp || 0) +
+    Number(winnerCm.fn || 0) +
+    Number(winnerCm.tp || 0)
+  const posTestSamples = Number(winnerCm.tp || 0) + Number(winnerCm.fn || 0)
+  const posTestPct = totalTestSamples > 0 ? (posTestSamples / totalTestSamples) * 100 : 0
+
   const featEntries = inspected?.feature_importance_json
     ? Object.entries(inspected.feature_importance_json).sort((a, b) => b[1] - a[1])
     : []
 
   const dynamicPct = featEntries
-    .filter(([k]) => k !== 'area_km2' && k !== 'hist_fire_density')
+    .filter(([k]) => !SPATIAL_PLAN_B_FEATURES.has(k))
     .reduce((acc, [, v]) => acc + Number(v), 0)
+
+  const winnerF15 = activeWinner
+    ? computeF15(activeWinner.precision, activeWinner.recall)
+    : 0
 
   return (
     <div className="fixed inset-0 z-[2000] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
@@ -40,10 +65,13 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
             </div>
             <div>
               <h2 className="text-lg font-bold text-white">
-                Evaluasi Model Machine Learning (Test Set 2024–2025)
+                Evaluasi Model Machine Learning (Blind Test Set 2024–2025)
               </h2>
               <p className="text-xs text-slate-400">
-                106.726 sampel uji imbalanced alami (12,57% kejadian api) • Kalibrasi Isotonic Regression (Val 2023)
+                {totalTestSamples > 0
+                  ? `${totalTestSamples.toLocaleString('id-ID')} sampel uji imbalanced alami (${posTestPct.toFixed(2)}% hari api vegetasi FIRMS type=0)`
+                  : 'Sampel uji imbalanced alami (FIRMS vegetasi type=0)'}{' '}
+                • Kalibrasi Platt Sigmoid / Isotonic (OOF Brier Val 2023) • Seleksi PR-AUC &amp; Threshold F1.5
               </p>
             </div>
           </div>
@@ -64,7 +92,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
               <div className="flex items-center gap-3">
                 <Award className="h-8 w-8 shrink-0 text-emerald-400" />
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-bold text-emerald-300">
                       Model Aktif Produksi: {activeWinner.model_name}
                     </span>
@@ -73,24 +101,34 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                     </span>
                   </div>
                   <p className="mt-0.5 text-xs text-slate-300">
-                    Akurasi <strong>{formatPercent(activeWinner.accuracy, 2)}</strong> (Target &gt;85% tercapai) •
+                    Akurasi <strong>{formatPercent(activeWinner.accuracy, 2)}</strong> •
+                    Recall <strong>{Number(activeWinner.recall).toFixed(4)}</strong> •
                     ROC-AUC <strong>{Number(activeWinner.roc_auc).toFixed(4)}</strong> •
-                    Brier Score <strong>{Number(activeWinner.brier_score).toFixed(4)}</strong>
+                    PR-AUC <strong>{Number(activeWinner.pr_auc).toFixed(4)}</strong> •
+                    Brier <strong>{Number(activeWinner.brier_score).toFixed(4)}</strong>
                   </p>
                 </div>
               </div>
               <div className="text-right text-xs text-slate-400">
-                <div>Threshold Optimal: <strong className="text-slate-100">{activeWinner.decision_threshold}</strong></div>
-                <div>F1-Score: <strong className="text-slate-100">{Number(activeWinner.f1_score).toFixed(4)}</strong></div>
+                <div>
+                  Threshold F1.5:{' '}
+                  <strong className="text-slate-100">{activeWinner.decision_threshold}</strong>
+                </div>
+                <div>
+                  F1 / F1.5:{' '}
+                  <strong className="text-slate-100">
+                    {Number(activeWinner.f1_score).toFixed(4)} / {winnerF15.toFixed(4)}
+                  </strong>
+                </div>
               </div>
             </div>
           )}
 
           {/* Tabel Perbandingan 6 Kandidat (Plan A vs Plan B) */}
           <div>
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-200">
-                Perbandingan Plan A (Murni Meteorologi) vs Plan B (Ablation + Kepadatan Spasial)
+                Ablation Study: Plan A (13 Fitur Cuaca &amp; Gambut) vs Plan B (18 Fitur + Spasial &amp; Musiman Lokal)
               </h3>
               <span className="text-xs text-slate-400">Klik baris untuk inspeksi detail</span>
             </div>
@@ -113,6 +151,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                 <tbody className="divide-y divide-slate-800 bg-slate-900/50">
                   {evaluations.map((m) => {
                     const isPicked = inspected && inspected.id === m.id
+                    const isPlanA = String(m.scenario || '').startsWith('Plan A')
                     return (
                       <tr
                         key={m.id}
@@ -122,7 +161,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                         }`}
                       >
                         <td className="px-3 py-2.5 font-medium text-slate-300">
-                          {m.scenario.includes('Plan A') ? 'Plan A (Cuaca)' : 'Plan B (Ablation)'}
+                          {isPlanA ? 'Plan A (13 Fitur)' : 'Plan B (18 Fitur)'}
                         </td>
                         <td className="px-3 py-2.5 font-semibold text-white">{m.model_name}</td>
                         <td
@@ -144,7 +183,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                         <td className="px-3 py-2.5 text-right text-slate-300">
                           {Number(m.roc_auc).toFixed(4)}
                         </td>
-                        <td className="px-3 py-2.5 text-right text-slate-300">
+                        <td className="px-3 py-2.5 text-right font-semibold text-sky-300">
                           {Number(m.pr_auc).toFixed(4)}
                         </td>
                         <td className="px-3 py-2.5 text-right text-slate-300">
@@ -176,7 +215,9 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                   Confusion Matrix — {inspected.model_name}
                 </h4>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  {inspected.scenario} • False Positive Rate:{' '}
+                  {inspected.scenario} • Threshold:{' '}
+                  <strong className="text-slate-200">{inspected.decision_threshold}</strong> •
+                  FPR:{' '}
                   <strong className="text-slate-200">
                     {formatPercent(inspected.false_positive_rate, 2)}
                   </strong>
@@ -230,15 +271,15 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                       Kontribusi Fitur (Feature Importance)
                     </h4>
                     <p className="mt-0.5 text-xs text-slate-400">
-                      Bobot fitur dinamis cuaca &amp; musim:{' '}
+                      Bobot fitur meteorologi &amp; kekeringan gambut:{' '}
                       <strong className="text-orange-300">{dynamicPct.toFixed(1)}%</strong>
                     </p>
                   </div>
                 </div>
 
-                <div className="mt-3 space-y-2.5">
+                <div className="mt-3 max-h-72 space-y-2.5 overflow-y-auto pr-1">
                   {featEntries.map(([feat, pct]) => {
-                    const isSpatial = feat === 'area_km2' || feat === 'hist_fire_density'
+                    const isSpatial = SPATIAL_PLAN_B_FEATURES.has(feat)
                     return (
                       <div key={feat}>
                         <div className="mb-1 flex items-center justify-between text-xs">
@@ -261,12 +302,12 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                     )
                   })}
                 </div>
-                <div className="mt-3 flex items-center gap-4 text-[11px] text-slate-400">
+                <div className="mt-3 flex flex-wrap items-center gap-4 text-[11px] text-slate-400">
                   <span className="flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-sm bg-orange-500" /> Fitur Cuaca &amp; Musim Dinamis
+                    <span className="h-2.5 w-2.5 rounded-sm bg-orange-500" /> Meteorologi &amp; Gambut (Plan A)
                   </span>
                   <span className="flex items-center gap-1.5">
-                    <span className="h-2.5 w-2.5 rounded-sm bg-sky-500" /> Fitur Spasial Statis
+                    <span className="h-2.5 w-2.5 rounded-sm bg-sky-500" /> Spasial &amp; Musiman Lokal (Plan B)
                   </span>
                 </div>
               </div>
