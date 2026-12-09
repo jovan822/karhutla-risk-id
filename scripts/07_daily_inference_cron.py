@@ -4,7 +4,7 @@ import os
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
@@ -42,6 +42,7 @@ WITA_PROV_CODES = {"51", "52", "53", "62", "63", "64", "65", "71", "72", "73", "
 WIT_PROV_CODES = {"81", "82", "91", "92", "93", "94", "95", "96"}
 
 BMKG_SLEEP_SEC = 1.1
+HISTORY_WINDOW_DAYS = 30
 
 
 def get_province_tz(province_id: str) -> timezone:
@@ -83,6 +84,77 @@ def fetch_all_history_buffer(sb, cutoff_date: str) -> list[dict]:
             break
         offset += page_size
     return all_rows
+
+
+def fetch_existing_hotspot_ids(sb) -> list:
+    """Mengambil seluruh primary key `id` yang saat ini ada di active_hotspots (dengan paginasi)."""
+    old_ids = []
+    page_size = 1000
+    offset = 0
+    while True:
+        resp = (
+            sb.table("active_hotspots")
+            .select("id")
+            .order("id", desc=False)
+            .range(offset, offset + page_size - 1)
+            .execute()
+        )
+        batch = resp.data or []
+        old_ids.extend(r["id"] for r in batch if "id" in r)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return old_ids
+
+
+def build_contiguous_30d_history(
+    zone_records: list[dict], local_today: date, window_days: int = HISTORY_WINDOW_DAYS
+) -> tuple[list[dict], int]:
+    """
+    Menyusun deret kalender 30 hari berturut-turut (H-30 s.d. H-1) tanpa tanggal bolong.
+    - Jika ada hari terlewat (cron gagal), suhu & VPD diisi dari hari terdekat (ffill/bfill),
+      sedangkan rain_mm diisi 0.0 mm agar ukuran jendela 7/14/30 hari tetap presisi kalender.
+    Mengembalikan: (list_30_hari_terurut, jumlah_hari_terinterpolasi)
+    """
+    by_date = {}
+    for rec in zone_records:
+        d_str = str(rec["obs_date"])[:10]
+        if d_str < local_today.isoformat():
+            by_date[d_str] = rec
+
+    calendar_dates = [
+        (local_today - timedelta(days=offset)).isoformat()
+        for offset in range(window_days, 0, -1)
+    ]
+
+    # Cari nilai awal fallback terdekat jika H-30 kebetulan kosong
+    first_known = next((by_date[d] for d in calendar_dates if d in by_date), None)
+    last_temp = float(first_known["temp_max_c"]) if first_known else 31.0
+    last_vpd = float(first_known["vpd_kpa"]) if first_known else compute_vpd_kpa(31.0, 65.0)
+
+    contiguous = []
+    missing_days = 0
+    for d_str in calendar_dates:
+        if d_str in by_date:
+            rec = by_date[d_str]
+            last_temp = float(rec["temp_max_c"])
+            last_vpd = float(rec["vpd_kpa"])
+            contiguous.append({
+                "obs_date": d_str,
+                "rain_mm": float(rec["rain_mm"]),
+                "temp_max_c": last_temp,
+                "vpd_kpa": last_vpd,
+            })
+        else:
+            missing_days += 1
+            contiguous.append({
+                "obs_date": d_str,
+                "rain_mm": 0.0,
+                "temp_max_c": last_temp,
+                "vpd_kpa": last_vpd,
+            })
+
+    return contiguous, missing_days
 
 
 def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
@@ -138,40 +210,77 @@ def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
     return {}
 
 
-def compute_chained_rolling_features(past_records: list[dict], future_weather: list[dict]) -> list[dict]:
+def compute_chained_rolling_features(
+    past_30d_records: list[dict], future_items: list[tuple[int, date, dict]], local_today: date
+) -> list[dict]:
     """
-    Menghitung fitur memori kekeringan gambut & penguapan secara berantai untuk H+0, H+1, H+2:
-    rain_7d_mm, rain_14d_mm, rain_30d_mm, vpd_7d_mean, temp_7d_mean, dry_streak_days.
+    Menghitung fitur memori kekeringan gambut & penguapan secara berantai berdasarkan kalender
+    utuh (kebal terhadap slot horizon BMKG yang hilang maupun hari histori yang terlewat).
     """
-    rains = [r["rain_mm"] for r in past_records]
-    temps = [r["temp_max_c"] for r in past_records]
-    vpds = [r["vpd_kpa"] for r in past_records]
+    by_date = {
+        rec["obs_date"]: {
+            "rain_mm": rec["rain_mm"],
+            "temp_max_c": rec["temp_max_c"],
+            "vpd_kpa": rec["vpd_kpa"],
+        }
+        for rec in past_30d_records
+    }
+
+    for _, target_d, w in future_items:
+        by_date[target_d.isoformat()] = {
+            "rain_mm": w["rain_mm"],
+            "temp_max_c": w["temp_max_c"],
+            "vpd_kpa": w["vpd_kpa"],
+        }
+
+    # Pastikan urutan kalender dari H-30 s.d. max(target_d) tidak ada celah jika H+0/H+1 bolong dari BMKG
+    max_h = max(h for h, _, _ in future_items)
+    ordered_dates = [
+        (local_today - timedelta(days=HISTORY_WINDOW_DAYS) + timedelta(days=i)).isoformat()
+        for i in range(HISTORY_WINDOW_DAYS + max_h + 1)
+    ]
+
+    rains, temps, vpds = [], [], []
+    date_to_idx = {}
+    last_t = past_30d_records[-1]["temp_max_c"] if past_30d_records else 31.0
+    last_v = past_30d_records[-1]["vpd_kpa"] if past_30d_records else 1.5
+
+    for idx, d_str in enumerate(ordered_dates):
+        if d_str in by_date:
+            item = by_date[d_str]
+            last_t = item["temp_max_c"]
+            last_v = item["vpd_kpa"]
+            rains.append(item["rain_mm"])
+            temps.append(last_t)
+            vpds.append(last_v)
+        else:
+            rains.append(0.0)
+            temps.append(last_t)
+            vpds.append(last_v)
+        date_to_idx[d_str] = idx
 
     results = []
-    for w in future_weather:
-        rains.append(w["rain_mm"])
-        temps.append(w["temp_max_c"])
-        vpds.append(w["vpd_kpa"])
-
-        rain_7d = round(sum(rains[-7:]), 2)
-        rain_14d = round(sum(rains[-14:]), 2)
-        rain_30d = round(sum(rains[-30:]), 2)
-        vpd_7d = round(float(np.mean(vpds[-7:])), 4)
-        temp_7d = round(float(np.mean(temps[-7:])), 2)
+    for _, target_d, _ in future_items:
+        end_i = date_to_idx[target_d.isoformat()] + 1
+        r_slice_30 = rains[max(0, end_i - 30) : end_i]
+        r_slice_14 = rains[max(0, end_i - 14) : end_i]
+        r_slice_7 = rains[max(0, end_i - 7) : end_i]
+        v_slice_7 = vpds[max(0, end_i - 7) : end_i]
+        t_slice_7 = temps[max(0, end_i - 7) : end_i]
 
         streak = 0
-        for val in reversed(rains):
+        for val in reversed(rains[:end_i]):
             if val < 1.0:
                 streak += 1
             else:
                 break
 
         results.append({
-            "rain_7d_mm": rain_7d,
-            "rain_14d_mm": rain_14d,
-            "rain_30d_mm": rain_30d,
-            "vpd_7d_mean": vpd_7d,
-            "temp_7d_mean": temp_7d,
+            "rain_7d_mm": round(sum(r_slice_7), 2),
+            "rain_14d_mm": round(sum(r_slice_14), 2),
+            "rain_30d_mm": round(sum(r_slice_30), 2),
+            "vpd_7d_mean": round(float(np.mean(v_slice_7)), 4),
+            "temp_7d_mean": round(float(np.mean(t_slice_7)), 2),
             "dry_streak_days": streak,
         })
     return results
@@ -189,7 +298,7 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
 
     text = resp.text.strip()
     if not text or "latitude" not in text.splitlines()[0]:
-        print("  Tidak ada data titik panas aktif baru dari FIRMS.")
+        print("  Tidak ada respon CSV valid dari FIRMS; mempertahankan data sebelumnya.")
         return
 
     df = pd.read_csv(io.StringIO(text))
@@ -197,8 +306,13 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
     df = df[df["confidence"].isin(["n", "h", "nominal", "high"])].copy()
     df = df.drop_duplicates(subset=["latitude", "longitude", "acq_date", "acq_time"]).reset_index(drop=True)
 
+    # Catat seluruh ID lama SEBELUM melakukan insert agar bisa dihapus secara aman setelah insert tuntas
+    old_hotspot_ids = fetch_existing_hotspot_ids(sb)
+
     if df.empty:
-        sb.table("active_hotspots").delete().neq("id", 0).execute()
+        if old_hotspot_ids:
+            for i in range(0, len(old_hotspot_ids), 500):
+                sb.table("active_hotspots").delete().in_("id", old_hotspot_ids[i : i + 500]).execute()
         sb.table("active_hotspot_areas").delete().neq("province_id", "").execute()
         print("  0 titik panas confidence nominal/high dalam 24 jam terakhir.")
         return
@@ -263,8 +377,11 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
             "pixel_geojson": mapping(pgeom),
         })
 
+    batch_ts = now_wib.isoformat()
     area_rows = []
+    active_pids = set()
     for pid, geom_list in polys_by_prov.items():
+        active_pids.add(pid)
         merged = unary_union(geom_list)
         merged_gs = gpd.GeoSeries([merged], crs="EPSG:4326").to_crs("+proj=cea")
         area_km2 = round(float(merged_gs.area.iloc[0] / 1e6), 4)
@@ -273,18 +390,33 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
             "hotspot_count": len(geom_list),
             "union_area_km2": area_km2,
             "union_area_ha": round(area_km2 * 100.0, 2),
-            "updated_at": now_wib.isoformat(),
+            "updated_at": batch_ts,
         })
 
-    sb.table("active_hotspots").delete().neq("id", 0).execute()
+    # 1. INSERT-BEFORE-DELETE pada active_hotspots:
+    # Masukkan semua titik baru terlebih dahulu; jika koneksi gagal di tengah jalan, titik lama masih aman
     for i in range(0, len(hotspot_rows), 500):
         sb.table("active_hotspots").insert(hotspot_rows[i : i + 500]).execute()
 
-    sb.table("active_hotspot_areas").delete().neq("province_id", "").execute()
+    if old_hotspot_ids:
+        for i in range(0, len(old_hotspot_ids), 500):
+            sb.table("active_hotspots").delete().in_("id", old_hotspot_ids[i : i + 500]).execute()
+
+    # 2. UPSERT-BEFORE-CLEANUP pada active_hotspot_areas:
+    # Upsert provinsi yang aktif sekarang, lalu hapus provinsi lama yang sudah tidak punya titik panas
     if area_rows:
         sb.table("active_hotspot_areas").upsert(area_rows).execute()
+        existing_areas = sb.table("active_hotspot_areas").select("province_id").execute().data or []
+        stale_pids = [r["province_id"] for r in existing_areas if r["province_id"] not in active_pids]
+        if stale_pids:
+            sb.table("active_hotspot_areas").delete().in_("province_id", stale_pids).execute()
+    else:
+        sb.table("active_hotspot_areas").delete().neq("province_id", "").execute()
 
-    print(f"  {len(hotspot_rows)} titik panas aktif & {len(area_rows)} ringkasan luas union provinsi tersimpan.")
+    print(
+        f"  {len(hotspot_rows)} titik panas aktif baru tersimpan "
+        f"({len(old_hotspot_ids)} titik lama dibersihkan) & {len(area_rows)} ringkasan provinsi diperbarui."
+    )
 
 
 def main():
@@ -301,7 +433,7 @@ def main():
     base_model = artifact["base_model"]
     calibrator = artifact["calibrator"]
     feature_cols = artifact["features"]
-    decision_threshold = float(artifact.get("threshold", 0.22))
+    decision_threshold = float(artifact.get("threshold", 0.18))
     print(
         f"Model aktif: {artifact.get('model_name')} [{artifact.get('scenario')}] | "
         f"Threshold: {decision_threshold}"
@@ -315,7 +447,6 @@ def main():
     zones = zones_resp.data
     print(f"Memuat {len(zones)} zona pantauan dari Supabase...")
 
-    # Tarik riwayat 35 hari penuh dengan paginasi agar fitur rain_30d_mm akurat untuk semua 146 zona
     cutoff_date = (today_wib - timedelta(days=35)).isoformat()
     hist_rows = fetch_all_history_buffer(sb, cutoff_date)
     print(f"Memuat {len(hist_rows):,} baris histori cuaca (35 hari terakhir) dari Supabase...")
@@ -344,9 +475,10 @@ def main():
         morning_h0_map = {(r["zone_id"], r["forecast_date"]): r for r in h0_resp.data}
 
     session = requests.Session()
-    session.headers.update({"User-Agent": "KarhutlaRisk-DailyCron/2.0"})
+    session.headers.update({"User-Agent": "KarhutlaRisk-DailyCron/2.1"})
 
     feature_rows, meta_rows, today_buffer_updates = [], [], []
+    interpolated_zones_cnt = 0
 
     for idx, z in enumerate(zones, start=1):
         zid = z["zone_id"]
@@ -380,14 +512,14 @@ def main():
         if not horizon_items:
             continue
 
-        past_records = [
-            rec for rec in raw_hist_map.get(zid, []) if rec["obs_date"] < local_today.isoformat()
-        ]
-        if not past_records:
-            past_records = [{"rain_mm": 0.0, "temp_max_c": 31.0, "vpd_kpa": 1.5}] * 7
+        # Reindex kalender H-30 s.d. H-1 agar bebas celah tanggal bolong
+        past_30d, missing_cnt = build_contiguous_30d_history(
+            raw_hist_map.get(zid, []), local_today, window_days=HISTORY_WINDOW_DAYS
+        )
+        if missing_cnt > 0:
+            interpolated_zones_cnt += 1
 
-        future_weather = [item[2] for item in horizon_items]
-        chained_feats = compute_chained_rolling_features(past_records, future_weather)
+        chained_feats = compute_chained_rolling_features(past_30d, horizon_items, local_today)
 
         z_prof = spatial_profiles.get(zid, {})
         hist_dens = float(z_prof.get("hist_fire_density", z["hist_fire_density"]))
@@ -433,6 +565,11 @@ def main():
         if idx % 30 == 0 or idx == len(zones):
             print(f"  Progres BMKG: {idx}/{len(zones)} zona selesai...", flush=True)
 
+    if interpolated_zones_cnt > 0:
+        print(
+            f"  [INFO] Reindex kalender 30 hari mengisi celah tanggal bolong pada {interpolated_zones_cnt} zona."
+        )
+
     if feature_rows:
         X_live = pd.DataFrame(feature_rows, columns=feature_cols)
         raw_probs = base_model.predict_proba(X_live)[:, 1]
@@ -463,7 +600,6 @@ def main():
 
     if today_buffer_updates:
         sb.table("weather_history_buffer").upsert(today_buffer_updates).execute()
-        # Pertahankan histori 45 hari agar jendela rain_30d_mm selalu utuh
         sb.table("weather_history_buffer").delete().lt(
             "obs_date", (today_wib - timedelta(days=45)).isoformat()
         ).execute()
