@@ -1,3 +1,4 @@
+import argparse
 import json
 import os
 import time
@@ -92,21 +93,30 @@ def fetch_realtime_past_weather(zones_df: pd.DataFrame, today_wib, days: int = S
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Seed master data & evaluasi model ke Supabase.")
+    parser.add_argument(
+        "--only-eval",
+        action="store_true",
+        help="Hanya memperbarui tabel model_evaluations tanpa menarik ulang histori cuaca.",
+    )
+    args = parser.parse_args()
+
     sb = create_client(SUPABASE_URL, SUPABASE_KEY)
 
-    print("1/4. Mengunggah 38 provinsi...")
-    provs_df = pd.read_csv(PROVS_CSV)
-    provs_df["province_id"] = provs_df["province_id"].astype(str).str.zfill(2)
-    sb.table("provinces").upsert(provs_df.to_dict(orient="records")).execute()
-    print(f"     {len(provs_df)} provinsi tersimpan.")
+    if not args.only_eval:
+        print("1/4. Mengunggah 38 provinsi...")
+        provs_df = pd.read_csv(PROVS_CSV)
+        provs_df["province_id"] = provs_df["province_id"].astype(str).str.zfill(2)
+        sb.table("provinces").upsert(provs_df.to_dict(orient="records")).execute()
+        print(f"     {len(provs_df)} provinsi tersimpan.")
 
-    print("2/4. Mengunggah zona pantauan kecamatan...")
-    zones_df = pd.read_csv(ZONES_CSV)
-    zones_df["province_id"] = zones_df["province_id"].astype(str).str.zfill(2)
-    sb.table("monitoring_zones").upsert(zones_df.to_dict(orient="records")).execute()
-    print(f"     {len(zones_df)} zona tersimpan.")
+        print("2/4. Mengunggah zona pantauan kecamatan...")
+        zones_df = pd.read_csv(ZONES_CSV)
+        zones_df["province_id"] = zones_df["province_id"].astype(str).str.zfill(2)
+        sb.table("monitoring_zones").upsert(zones_df.to_dict(orient="records")).execute()
+        print(f"     {len(zones_df)} zona tersimpan.")
 
-    print("3/4. Mengunggah hasil evaluasi 6 kandidat model ML...")
+    print("3/4. Mengunggah hasil evaluasi 6 kandidat model ML (termasuk F1.5-Score)...")
     metrics_data = json.loads(METRICS_JSON.read_text(encoding="utf-8"))
     sb.table("model_evaluations").delete().neq("id", 0).execute()
     eval_rows = []
@@ -119,6 +129,7 @@ def main():
             "precision": m["precision"],
             "recall": m["recall"],
             "f1_score": m["f1_score"],
+            "f1_5_score": m["f1_5_score"],
             "roc_auc": m["roc_auc"],
             "pr_auc": m["pr_auc"],
             "brier_score": m["brier_score"],
@@ -129,6 +140,10 @@ def main():
         })
     sb.table("model_evaluations").insert(eval_rows).execute()
     print(f"     {len(eval_rows)} baris evaluasi model tersimpan.")
+
+    if args.only_eval:
+        print("\n=== UPDATE model_evaluations SELESAI ===")
+        return
 
     today_wib = datetime.now(WIB).date()
     print(

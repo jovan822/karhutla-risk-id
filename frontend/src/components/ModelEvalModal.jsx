@@ -51,7 +51,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
     .reduce((acc, [, v]) => acc + Number(v), 0)
 
   const winnerF15 = activeWinner
-    ? computeF15(activeWinner.precision, activeWinner.recall)
+    ? Number(activeWinner.f1_5_score ?? computeF15(activeWinner.precision, activeWinner.recall))
     : 0
 
   return (
@@ -142,6 +142,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                     <th className="px-3 py-2.5 text-right">Precision</th>
                     <th className="px-3 py-2.5 text-right">Recall</th>
                     <th className="px-3 py-2.5 text-right">F1-Score</th>
+                    <th className="px-3 py-2.5 text-right">F1.5</th>
                     <th className="px-3 py-2.5 text-right">ROC-AUC</th>
                     <th className="px-3 py-2.5 text-right">PR-AUC</th>
                     <th className="px-3 py-2.5 text-right">Brier</th>
@@ -152,6 +153,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                   {evaluations.map((m) => {
                     const isPicked = inspected && inspected.id === m.id
                     const isPlanA = String(m.scenario || '').startsWith('Plan A')
+                    const f15 = Number(m.f1_5_score ?? computeF15(m.precision, m.recall))
                     return (
                       <tr
                         key={m.id}
@@ -179,6 +181,9 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                         </td>
                         <td className="px-3 py-2.5 text-right font-semibold text-orange-300">
                           {Number(m.f1_score).toFixed(4)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right font-semibold text-amber-300">
+                          {f15.toFixed(4)}
                         </td>
                         <td className="px-3 py-2.5 text-right text-slate-300">
                           {Number(m.roc_auc).toFixed(4)}
