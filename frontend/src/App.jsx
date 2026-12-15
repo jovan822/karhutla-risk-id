@@ -111,7 +111,7 @@ export default function App() {
     } catch (err) {
       setErrorMsg(
         err?.message ||
-          'Gagal memuat data dari Supabase. Periksa VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY di frontend/.env.'
+        'Gagal memuat data dari Supabase. Periksa VITE_SUPABASE_URL & VITE_SUPABASE_ANON_KEY di frontend/.env.'
       )
     } finally {
       setLoading(false)
@@ -265,9 +265,7 @@ export default function App() {
               <Flame className="h-4 w-4" />
             </div>
             <div className="leading-tight">
-              <div className="text-sm font-extrabold tracking-tight text-white">
-                IndoFire Risk
-              </div>
+              <div className="text-sm font-extrabold tracking-tight text-white">HotspotRiskID</div>
               <div className="text-[10px] text-slate-400">
                 38 Provinsi • BMKG + NASA FIRMS
               </div>
@@ -297,11 +295,10 @@ export default function App() {
                 key={item.val}
                 type="button"
                 onClick={() => setHorizon(item.val)}
-                className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${
-                  horizon === item.val
+                className={`rounded-lg px-2.5 py-1.5 text-xs font-semibold transition ${horizon === item.val
                     ? 'bg-orange-500 text-white shadow'
                     : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-                }`}
+                  }`}
               >
                 {item.label}
               </button>
@@ -313,11 +310,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => setShowHeatmap((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                showHeatmap
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${showHeatmap
                   ? 'bg-amber-500/20 text-amber-300'
                   : 'text-slate-400 hover:text-slate-200'
-              }`}
+                }`}
               title="Tampilkan/Sembunyikan Heatmap"
             >
               <Layers className="h-3.5 w-3.5" />
@@ -326,11 +322,10 @@ export default function App() {
             <button
               type="button"
               onClick={() => setShowHotspots((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                showHotspots
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${showHotspots
                   ? 'bg-red-500/20 text-red-300'
                   : 'text-slate-400 hover:text-slate-200'
-              }`}
+                }`}
               title="Tampilkan/Sembunyikan Titik Panas 24 Jam FIRMS"
             >
               <Flame className="h-3.5 w-3.5" />
@@ -392,11 +387,10 @@ export default function App() {
                   key={p.province_id}
                   type="button"
                   onClick={() => handleSelectProvince(p.province_id)}
-                  className={`flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition ${
-                    selectedProvinceId === p.province_id
+                  className={`flex w-full items-center justify-between gap-2 rounded-xl border px-2.5 py-2 text-left transition ${selectedProvinceId === p.province_id
                       ? 'border-orange-500/70 bg-orange-500/15'
                       : 'border-slate-800 bg-slate-950/60 hover:border-slate-700'
-                  }`}
+                    }`}
                 >
                   <div className="flex min-w-0 items-center gap-2">
                     <span className="text-[11px] font-bold text-slate-500">
