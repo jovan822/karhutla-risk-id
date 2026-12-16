@@ -46,7 +46,6 @@ def fetch_zone_weather(session: requests.Session, lat: float, lon: float, retrie
                 "PRECTOTCORR": [param_data["PRECTOTCORR"][d] for d in dates],
             })
 
-            # Bersihkan nilai sentinel -999 NASA POWER
             for col in ["T2M_MAX", "T2MDEW", "WS2M_MAX", "PRECTOTCORR"]:
                 df[col] = pd.to_numeric(df[col], errors="coerce").replace(-999.0, np.nan)
                 df[col] = df[col].ffill().bfill()

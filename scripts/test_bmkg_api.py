@@ -5,7 +5,6 @@ from pathlib import Path
 
 import requests
 
-# Kode sampel resmi BMKG (Kemayoran, Jakarta Pusat)
 SAMPLE_ADM4 = "31.71.03.1001"
 URL = f"https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4={SAMPLE_ADM4}"
 OUTPUT_PATH = Path("data/raw/bmkg_sample.json")
@@ -36,7 +35,6 @@ def main():
         print(f"[ERROR] Gagal mengambil data BMKG: {exc}")
         return
 
-    # Simpan mentahan JSON untuk inspeksi lanjutan
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     print(f"JSON mentah disimpan ke: {OUTPUT_PATH}\n")
@@ -63,7 +61,6 @@ def main():
     print("Semua key dalam 1 slot cuaca:")
     print(sorted(slots[0].keys()), "\n")
 
-    # Kelompokkan berdasarkan tanggal lokal (YYYY-MM-DD)
     grouped = defaultdict(list)
     for slot in slots:
         dt_str = slot.get("local_datetime") or slot.get("datetime") or ""

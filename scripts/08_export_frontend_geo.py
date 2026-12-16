@@ -27,11 +27,9 @@ def main():
     gdf = gpd.read_file(GADM_GPKG, layer=adm2_layer)
     gdf["name"] = gdf.apply(map_38_provinces, axis=1)
 
-    # Gabungkan kabupaten per provinsi (dissolve) & sederhanakan geometri (~1.5 km)
     provs_gdf = gdf.dissolve(by="name", as_index=False)[["name", "geometry"]]
     provs_gdf["geometry"] = provs_gdf["geometry"].simplify(tolerance=0.015, preserve_topology=True)
 
-    # Cocokkan tepat dengan province_id dan is_urban_masked di Supabase
     provs_meta = pd.read_csv(PROVS_CSV)
     provs_meta["province_id"] = provs_meta["province_id"].astype(str).str.zfill(2)
     merged = provs_gdf.merge(provs_meta, on="name", how="inner")

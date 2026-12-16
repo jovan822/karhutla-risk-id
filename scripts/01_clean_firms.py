@@ -28,13 +28,11 @@ def main():
     full = pd.concat(frames, ignore_index=True)
     total_awal = len(full)
 
-    # 1. Filter bounding box Indonesia
     full = full[
         (full["latitude"].between(LAT_MIN, LAT_MAX))
         & (full["longitude"].between(LON_MIN, LON_MAX))
     ]
 
-    # 2. Audit & filter sumber panas non-vegetasi (1=volcano, 2=static industrial flare, 3=offshore)
     if "type" in full.columns:
         type_num = pd.to_numeric(full["type"], errors="coerce")
         counts = type_num.value_counts(dropna=False).to_dict()
@@ -51,17 +49,14 @@ def main():
         print(f"Membuang {before_type - len(full):,} titik non-vegetasi (gunung api/flare/offshore).")
         full = full.drop(columns=["type"])
 
-    # 3. Filter confidence nominal & high
     full["confidence"] = full["confidence"].astype(str).str.strip().str.lower()
     full = full[full["confidence"].isin(["n", "h", "nominal", "high"])]
 
-    # 4. Parse tanggal & filter rentang 2013-2025
     full["acq_date"] = pd.to_datetime(full["acq_date"], errors="coerce")
     full = full.dropna(subset=["acq_date"])
     full["year"] = full["acq_date"].dt.year
     full = full[full["year"].between(2013, 2025)]
 
-    # 5. Deduplikasi
     dedup_cols = [c for c in ["latitude", "longitude", "acq_date", "acq_time"] if c in full.columns]
     full = full.drop_duplicates(subset=dedup_cols).reset_index(drop=True)
 

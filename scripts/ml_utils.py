@@ -3,7 +3,6 @@ import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.linear_model import LogisticRegression
 
-# Pemetaan kabupaten pemekaran Papua (GADM 4.1 -> 38 Provinsi)
 PAPUA_SELATAN_KABS = {"merauke", "bovendigoel", "mappi", "asmat"}
 PAPUA_TENGAH_KABS = {
     "nabire", "puncakjaya", "paniai", "mimika", "puncak", "dogiyai", "intanjaya", "deiyai"

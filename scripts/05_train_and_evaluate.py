@@ -76,7 +76,7 @@ SCORING_METRICS = {
     "recall": make_scorer(recall_score, zero_division=0),
     "f1": make_scorer(f1_score, zero_division=0),
     "roc_auc": "roc_auc",
-    "pr_auc": "average_precision",
+    "pr_auc": "average_precision",  
 }
 
 
@@ -139,7 +139,6 @@ class FoldSpatialFeaturesTransformer(BaseEstimator, TransformerMixin):
         self.zone_density_map_ = stats["density"].to_dict()
         self.zone_day_rate_map_ = stats["day_rate"].to_dict()
 
-        # Hitung zone_month_fire_rate per fold dengan Laplace/Bayesian smoothing yang sama dengan skrip 04
         n_zones = max(len(stats), 1)
         self.global_prior_ = float(y_arr.sum()) / max(n_zones * span_days, 1.0)
         days_per_month_fold = 30.4375 * n_years
@@ -256,7 +255,6 @@ def build_candidate_specs():
         },
         "Random Forest": {
             "estimator": RandomForestClassifier(
-                # Subsample 45.000 baris per pohon: 15x lebih cepat pada 438k baris tanpa menurunkan AUC
                 max_samples=45000,
                 max_features="sqrt",
                 random_state=42,
@@ -267,7 +265,7 @@ def build_candidate_specs():
                 "max_depth": [10, 12, 14],
                 "min_samples_leaf": [20, 35, 50],
             },
-            "n_iter": 5,
+            "n_iter": 6,
         },
         "Logistic Regression": {
             "estimator": Pipeline([
@@ -369,7 +367,6 @@ def find_best_threshold(y_val: np.ndarray, val_probs: np.ndarray) -> float:
     for t in np.arange(0.12, 0.55, 0.01):
         preds = (val_probs >= t).astype(int)
         fpr = float(preds[neg_mask].sum()) / n_neg if n_neg > 0 else 0.0
-        # Batasi False Alarm maksimal 16% di puncak El Nino
         if fpr > 0.16:
             continue
         f15 = fbeta_score(y_val, preds, beta=1.5, zero_division=0)
@@ -377,7 +374,6 @@ def find_best_threshold(y_val: np.ndarray, val_probs: np.ndarray) -> float:
             best_score = f15
             best_t = float(round(t, 2))
 
-    # Fallback jika semua threshold memiliki FPR > 16%
     if best_score < 0:
         for t in np.arange(0.15, 0.55, 0.02):
             preds = (val_probs >= t).astype(int)
@@ -712,7 +708,14 @@ def main():
     (MODELS_DIR / "cv_tuning_report.json").write_text(
         json.dumps(all_tuning_logs, indent=2, ensure_ascii=False), encoding="utf-8"
     )
-    pd.DataFrame(all_cv_csv).to_csv(MODELS_DIR / "cv_5fold_summary.csv", index=False)
+    cv_df = pd.DataFrame(all_cv_csv)
+    cv_path = MODELS_DIR / "cv_5fold_summary.csv"
+    try:
+        cv_df.to_csv(cv_path, index=False, encoding="utf-8-sig")
+    except PermissionError:
+        fallback_path = MODELS_DIR / "cv_5fold_summary_backup.csv"
+        cv_df.to_csv(fallback_path, index=False, encoding="utf-8-sig")
+        print(f"[WARNING] {cv_path} terkunci (tutup Excel). Hasil disimpan ke: {fallback_path}")
 
     print("\n" + "=" * 86)
     print("RINGKASAN EVALUASI FINAL BLIND TEST SET (2024-2025 - IMBALANCED ALAMI)")

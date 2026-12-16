@@ -9,7 +9,7 @@ from tqdm import tqdm
 FIRMS_DIR = Path("data/raw/firms")
 GEO_DIR = Path("data/raw/geo")
 
-FIRMS_YEARS = range(2013, 2026)  # 2013 s.d. 2025
+FIRMS_YEARS = range(2013, 2026)
 GADM_URL = "https://geodata.ucdavis.edu/gadm/gadm4.1/gpkg/gadm41_IDN.gpkg"
 WILAYAH_URLS = [
     "https://raw.githubusercontent.com/cahyadsn/wilayah/master/db/wilayah.sql",
@@ -120,7 +120,7 @@ def download_and_parse_wilayah():
     rows = []
     for kode, nama in pattern.findall(text):
         nama_clean = nama.replace("\\'", "'").replace("''", "'").strip()
-        level = kode.count(".") + 1  # 1=Prov, 2=Kab/Kota, 3=Kec(adm3), 4=Desa(adm4)
+        level = kode.count(".") + 1
         rows.append((kode, nama_clean, level))
 
     df = pd.DataFrame(rows, columns=["kode", "nama", "level"]).drop_duplicates(subset=["kode"])

@@ -127,7 +127,6 @@ def build_contiguous_30d_history(
         for offset in range(window_days, 0, -1)
     ]
 
-    # Cari nilai awal fallback terdekat jika H-30 kebetulan kosong
     first_known = next((by_date[d] for d in calendar_dates if d in by_date), None)
     last_temp = float(first_known["temp_max_c"]) if first_known else 31.0
     last_vpd = float(first_known["vpd_kpa"]) if first_known else compute_vpd_kpa(31.0, 65.0)
@@ -233,7 +232,6 @@ def compute_chained_rolling_features(
             "vpd_kpa": w["vpd_kpa"],
         }
 
-    # Pastikan urutan kalender dari H-30 s.d. max(target_d) tidak ada celah jika H+0/H+1 bolong dari BMKG
     max_h = max(h for h, _, _ in future_items)
     ordered_dates = [
         (local_today - timedelta(days=HISTORY_WINDOW_DAYS) + timedelta(days=i)).isoformat()
@@ -306,7 +304,6 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
     df = df[df["confidence"].isin(["n", "h", "nominal", "high"])].copy()
     df = df.drop_duplicates(subset=["latitude", "longitude", "acq_date", "acq_time"]).reset_index(drop=True)
 
-    # Catat seluruh ID lama SEBELUM melakukan insert agar bisa dihapus secara aman setelah insert tuntas
     old_hotspot_ids = fetch_existing_hotspot_ids(sb)
 
     if df.empty:
@@ -393,8 +390,6 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
             "updated_at": batch_ts,
         })
 
-    # 1. INSERT-BEFORE-DELETE pada active_hotspots:
-    # Masukkan semua titik baru terlebih dahulu; jika koneksi gagal di tengah jalan, titik lama masih aman
     for i in range(0, len(hotspot_rows), 500):
         sb.table("active_hotspots").insert(hotspot_rows[i : i + 500]).execute()
 
@@ -402,8 +397,6 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
         for i in range(0, len(old_hotspot_ids), 500):
             sb.table("active_hotspots").delete().in_("id", old_hotspot_ids[i : i + 500]).execute()
 
-    # 2. UPSERT-BEFORE-CLEANUP pada active_hotspot_areas:
-    # Upsert provinsi yang aktif sekarang, lalu hapus provinsi lama yang sudah tidak punya titik panas
     if area_rows:
         sb.table("active_hotspot_areas").upsert(area_rows).execute()
         existing_areas = sb.table("active_hotspot_areas").select("province_id").execute().data or []
@@ -512,7 +505,6 @@ def main():
         if not horizon_items:
             continue
 
-        # Reindex kalender H-30 s.d. H-1 agar bebas celah tanggal bolong
         past_30d, missing_cnt = build_contiguous_30d_history(
             raw_hist_map.get(zid, []), local_today, window_days=HISTORY_WINDOW_DAYS
         )

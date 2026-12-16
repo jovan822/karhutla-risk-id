@@ -21,7 +21,7 @@ METRICS_JSON = Path("models/model_metrics.json")
 
 WIB = timezone(timedelta(hours=7))
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-SEED_HISTORY_DAYS = 35  # Mencukupi penuh kebutuhan fitur rain_30d_mm & dry_streak_days
+SEED_HISTORY_DAYS = 35 
 
 
 def fetch_realtime_past_weather(zones_df: pd.DataFrame, today_wib, days: int = SEED_HISTORY_DAYS) -> list[dict]:

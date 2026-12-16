@@ -12,7 +12,7 @@ FIRMS_PARQUET = Path("data/processed/firms_clean_2013_2025.parquet")
 POWER_DIR = Path("data/raw/nasa_power")
 
 OUT_DIR = Path("data/processed/dataset")
-NEG_POS_RATIO = 6  # Rasio negatif:positif 1:6 agar model tajam membedakan hari kering tanpa api
+NEG_POS_RATIO = 6
 BUFFER_METERS = 5000
 TRAIN_START_YEAR = 2013
 TRAIN_END_YEAR = 2022
@@ -38,7 +38,6 @@ def engineer_weather_features(df: pd.DataFrame) -> pd.DataFrame:
 
     df["temp_max_c"] = df["T2M_MAX"].astype(np.float32)
 
-    # RH_min dari T2M_MAX dan T2MDEW (rumus Magnus-Tetens)
     es_tmax = 0.6108 * np.exp((17.27 * df["temp_max_c"]) / (df["temp_max_c"] + 237.3))
     ea_tdew = 0.6108 * np.exp((17.27 * df["T2MDEW"]) / (df["T2MDEW"] + 237.3))
     df["humidity_min_pct"] = np.clip(100.0 * (ea_tdew / es_tmax), 5.0, 100.0).astype(np.float32)
@@ -46,21 +45,17 @@ def engineer_weather_features(df: pd.DataFrame) -> pd.DataFrame:
     df["wind_speed_max_ms"] = df["WS2M_MAX"].clip(lower=0.0).astype(np.float32)
     df["rain_mm"] = df["PRECTOTCORR"].clip(lower=0.0).astype(np.float32)
 
-    # Vapor Pressure Deficit (kPa)
     df["vpd_kpa"] = (es_tmax * (1.0 - (df["humidity_min_pct"] / 100.0))).clip(lower=0.0).astype(np.float32)
 
-    # Memori kekeringan pendek, menengah, & gambut dalam (7, 14, 30 hari)
     df["rain_7d_mm"] = df["rain_mm"].rolling(window=7, min_periods=1).sum().astype(np.float32)
     df["rain_14d_mm"] = df["rain_mm"].rolling(window=14, min_periods=1).sum().astype(np.float32)
     df["rain_30d_mm"] = df["rain_mm"].rolling(window=30, min_periods=1).sum().astype(np.float32)
 
-    # Akumulasi panas & defisit uap air 7 hari (fuel moisture depletion)
     df["vpd_7d_mean"] = df["vpd_kpa"].rolling(window=7, min_periods=1).mean().astype(np.float32)
     df["temp_7d_mean"] = df["temp_max_c"].rolling(window=7, min_periods=1).mean().astype(np.float32)
 
     df["dry_streak_days"] = compute_dry_streak(df["rain_mm"], threshold=1.0)
 
-    # Fitur bulan & siklikal
     month = df["date"].dt.month
     df["month"] = month.astype(np.int8)
     df["month_sin"] = np.sin(2.0 * np.pi * month / 12.0).astype(np.float32)
@@ -118,7 +113,6 @@ def main():
     ).round(6)
     hist_fire_day_rate_series = (fire_days_13_22 / TRAIN_SPAN_YEARS / area_safe).round(6)
 
-    # Simpan monitoring_zones.csv dengan kolom asli agar 100% kompatibel dengan skema tabel Supabase
     supabase_cols = [
         "zone_id", "province_id", "province_name", "kabupaten_name", "kecamatan_name",
         "adm3_code", "adm4_code", "lat", "lon", "area_km2", "fire_count_13_22", "hist_fire_density"
@@ -135,11 +129,10 @@ def main():
 
     zones_df["hist_fire_day_rate"] = hist_fire_day_rate_series
 
-    # Hitung zone_month_fire_rate (probabilitas hari terbakar di zona z pada bulan m selama 2013-2022)
-    # Rata-rata 1 bulan dalam 10 tahun = ~304.375 hari kalender; gunakan Laplace/Bayesian smoothing kecil
+
     days_per_month_10yr = 30.4375 * TRAIN_SPAN_YEARS
     global_prior = float(len(train_fire)) / max(len(zones_df) * 3652.5, 1.0)
-    smooth_weight = 10.0  # kekuatan smoothing ~10 hari
+    smooth_weight = 10.0
 
     zm_counts = train_fire.groupby(["zone_id", "month"]).size().to_dict()
     zm_records = []
@@ -166,7 +159,6 @@ def main():
     zm_df = pd.DataFrame(zm_records)
     print(f"     Profil spasial & musiman disimpan ke: {PROFILES_JSON}")
 
-    # Buffer tanggal +/- 2 hari dari kejadian api untuk pengecualian negative sampling
     buffer_frames = []
     for offset in [-2, -1, 0, 1, 2]:
         tmp = fire_events[["zone_id", "date"]].copy()
@@ -192,7 +184,6 @@ def main():
     full_df = full_df.merge(zones_df[meta_cols], on="zone_id", how="left")
     full_df = full_df.merge(zm_df, on=["zone_id", "month"], how="left")
 
-    # Fitur interaksi kekeringan atmosfer 7 hari x kerawanan spasial zona
     full_df["drought_exposure"] = (
         full_df["vpd_7d_mean"] * full_df["hist_fire_density"]
     ).astype(np.float32)

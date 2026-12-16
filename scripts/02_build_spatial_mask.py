@@ -18,11 +18,10 @@ OUT_PROVS_CSV = Path("data/processed/provinces_38.csv")
 OUT_GEOJSON = Path("data/processed/monitoring_zones.geojson")
 
 ZONES_PER_PROVINCE = 4
-MIN_DIST_DEG = 0.32  # ~35 km jarak minimum antar titik dalam 1 provinsi
-MAX_API_CHECKS_PER_PROV = 12  # Maksimal kecamatan kandidat yang diuji per provinsi
-BMKG_SLEEP_SEC = 1.1  # Aman di bawah batas 60 request/menit BMKG
+MIN_DIST_DEG = 0.32
+MAX_API_CHECKS_PER_PROV = 12
+BMKG_SLEEP_SEC = 1.1
 
-# Pemetaan kabupaten pemekaran Papua (GADM 4.1 -> 38 Provinsi)
 PAPUA_SELATAN_KABS = {"merauke", "bovendigoel", "mappi", "asmat"}
 PAPUA_TENGAH_KABS = {
     "nabire", "puncakjaya", "paniai", "mimika", "puncak", "dogiyai", "intanjaya", "deiyai"
@@ -233,7 +232,6 @@ def main():
             "centroid_lon": round(p_cent.x, 5),
         })
 
-        # Gunakan checkpoint jika provinsi ini sudah selesai sebelumnya
         if pname in checkpoint and len(checkpoint[pname]) > 0:
             selected_rows.extend(checkpoint[pname])
             print(f"  ({p_idx:02d}/38) [{p_kode}] {pname}: {len(checkpoint[pname])}/{ZONES_PER_PROVINCE} zona (dari checkpoint)", flush=True)
@@ -304,7 +302,6 @@ def main():
         selected_rows.extend(prov_zones)
         print(f" {len(prov_zones)}/{ZONES_PER_PROVINCE} zona terverifikasi", flush=True)
 
-    # Beri nomor urut zone_id Z001..Zxxx
     for idx, z in enumerate(selected_rows, start=1):
         z["zone_id"] = f"Z{idx:03d}"
 
