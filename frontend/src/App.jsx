@@ -9,7 +9,7 @@ import {
   RefreshCw,
   Satellite,
 } from 'lucide-react'
-import { supabase } from './lib/supabase'
+import { isSupabaseConfigured, supabase } from './lib/supabase'
 import MapView from './components/MapView'
 import SearchBar from './components/SearchBar'
 import DetailPanel from './components/DetailPanel'
@@ -50,6 +50,12 @@ export default function App() {
     setLoading(true)
     setErrorMsg('')
     try {
+      if (!isSupabaseConfigured || !supabase) {
+        throw new Error(
+          'Konfigurasi Supabase belum lengkap. Pastikan VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY telah diisi di frontend/.env.'
+        )
+      }
+
       const [
         provRes,
         zoneRes,
@@ -68,7 +74,11 @@ export default function App() {
           .order('forecast_date', { ascending: false })
           .order('updated_at', { ascending: false })
           .limit(1000),
-        supabase.from('active_hotspots').select('*').limit(3000),
+        supabase
+          .from('active_hotspots')
+          .select('*')
+          .order('acq_datetime', { ascending: false })
+          .limit(3000),
         supabase.from('active_hotspot_areas').select('*'),
         supabase.from('model_evaluations').select('*').order('id'),
         fetch('/data/provinces_38.geojson'),
@@ -84,6 +94,12 @@ export default function App() {
         evalRes.error
       if (firstErr) {
         throw new Error(firstErr.message)
+      }
+
+      if (!provGeoResp.ok || !zoneGeoResp.ok) {
+        throw new Error(
+          `Gagal memuat aset peta GeoJSON (status ${provGeoResp.status} / ${zoneGeoResp.status}).`
+        )
       }
 
       const [provGeoJson, zoneGeoJson] = await Promise.all([
@@ -277,6 +293,7 @@ export default function App() {
             zones={zones}
             predictions={predictions}
             horizon={horizon}
+            activeThreshold={activeThreshold}
             onSelectProvince={handleSelectProvince}
             onSelectZone={handleSelectZone}
           />

@@ -1,13 +1,38 @@
+"""
+Pipeline Cron Inferensi Harian Karhutla (BMKG Prakiraan Cuaca + NASA FIRMS VIIRS NRT).
+
+Asumsi Zona Waktu (Timezone) & Slot Prakiraan BMKG:
+1. Runner GitHub Actions (`ubuntu-latest`) selalu berjalan dalam zona waktu UTC (`timezone.utc`),
+   dan jadwal cron (`23:17 UTC` / `06:17 WIB` serta `11:17 UTC` / `18:17 WIB`) dapat mengalami
+   antrean tunda 3-6,5 jam (mis. jadwal sore baru dieksekusi pukul `17:25 UTC` = `00:25 WIB`
+   hari berikutnya, atau jadwal pagi baru berjalan pukul `03:00 UTC` = `10:00 WIB`).
+2. Indonesia memiliki 3 zona waktu tetap tanpa DST:
+   - WIB  (`Asia/Jakarta`,  UTC+7)
+   - WITA (`Asia/Makassar`, UTC+8)
+   - WIT  (`Asia/Jayapura`, UTC+9)
+3. Endpoint `/publik/prakiraan-cuaca?adm4=...` BMKG mengembalikan `local_datetime` sesuai
+   zona waktu lokal desa/kecamatan masing-masing dan membuang slot 3-jaman yang sudah lewat
+   pada hari berjalan (1 hari utuh = 8 slot 3-jaman; `< 6` slot berarti sebagian slot pagi/siang
+   hari tersebut sudah terlewat dari respons API).
+4. Oleh karena itu, proteksi cuaca `H+0` dievaluasi per zona menggunakan tanggal & jam lokal
+   provinsi masing-masing (`local_today`, `local_now`), dengan selalu memuat baseline `H+0`
+   hari berjalan dari Supabase tanpa bergantung semata pada jam WIB (`now_wib.hour >= 14`).
+"""
+
 import io
 import json
 import os
 import sys
 import time
+import warnings
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+# WAJIB: Pastikan folder `scripts/` berada di `sys.path` sebelum `joblib.load` dipanggil
+# agar kelas kustom `ml_utils.PlattLogitCalibrator` di dalam `models/winner_model.joblib` terbaca.
 SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -19,30 +44,38 @@ import requests
 from dotenv import load_dotenv
 from shapely.geometry import Point, box, mapping
 from shapely.ops import unary_union
+from sklearn.exceptions import InconsistentVersionWarning
 from supabase import create_client
 
 from ml_utils import PlattLogitCalibrator, classify_risk, compute_vpd_kpa  # noqa: F401
+from nrt_exclusion_rules import filter_nrt_static_hotspots
 
+load_dotenv(REPO_ROOT / ".env")
 load_dotenv()
 
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 FIRMS_MAP_KEY = os.environ.get("FIRMS_MAP_KEY", "").strip()
 
-MODEL_PATH = Path("models/winner_model.joblib")
-ZONES_GEOJSON = Path("data/processed/monitoring_zones.geojson")
-PROVS_GEOJSON = Path("frontend/public/data/provinces_38.geojson")
-PROFILES_JSON = Path("data/processed/zone_spatial_profiles.json")
+MODEL_PATH = REPO_ROOT / "models" / "winner_model.joblib"
+ZONES_GEOJSON = REPO_ROOT / "data" / "processed" / "monitoring_zones.geojson"
+PROVS_GEOJSON = REPO_ROOT / "frontend" / "public" / "data" / "provinces_38.geojson"
+PROFILES_JSON = REPO_ROOT / "data" / "processed" / "zone_spatial_profiles.json"
 
-WIB = timezone(timedelta(hours=7))
-WITA = timezone(timedelta(hours=8))
-WIT = timezone(timedelta(hours=9))
+# Offset tetap zona waktu Indonesia (tanpa DST): WIB=Asia/Jakarta, WITA=Asia/Makassar, WIT=Asia/Jayapura
+WIB = timezone(timedelta(hours=7), name="WIB")
+WITA = timezone(timedelta(hours=8), name="WITA")
+WIT = timezone(timedelta(hours=9), name="WIT")
 
 WITA_PROV_CODES = {"51", "52", "53", "62", "63", "64", "65", "71", "72", "73", "74", "75", "76"}
 WIT_PROV_CODES = {"81", "82", "91", "92", "93", "94", "95", "96"}
 
 BMKG_SLEEP_SEC = 1.1
 HISTORY_WINDOW_DAYS = 30
+# Hari prakiraan BMKG utuh memiliki 8 slot 3-jaman; < 6 slot menandakan slot awal hari sudah terpotong.
+MIN_FULL_DAY_BMKG_SLOTS = 6
+# Selaras dengan BUFFER_METERS = 5000 pada 04_build_ml_dataset.py (dapat dioverride via env bila perlu).
+ZONE_HOTSPOT_BUFFER_METERS = int(os.environ.get("FIRMS_ZONE_BUFFER_METERS", "5000"))
 
 
 def get_province_tz(province_id: str) -> timezone:
@@ -52,6 +85,19 @@ def get_province_tz(province_id: str) -> timezone:
     if pid in WITA_PROV_CODES:
         return WITA
     return WIB
+
+
+def load_model_artifact(model_path: Path) -> dict:
+    """Memuat artefak winner_model.joblib sekaligus mengaudit konsistensi versi scikit-learn."""
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", InconsistentVersionWarning)
+        artifact = joblib.load(model_path)
+
+    for w_item in caught:
+        if issubclass(w_item.category, InconsistentVersionWarning):
+            print(f"[WARN MODEL VERSION] {w_item.message}", flush=True)
+
+    return artifact
 
 
 def flatten_cuaca(cuaca_raw) -> list:
@@ -202,6 +248,7 @@ def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
                     "wind_speed_max_ms": round(ws_max_ms, 2),
                     "rain_mm": round(rain_mm, 2),
                     "vpd_kpa": round(vpd, 4),
+                    "slot_count": len(day_slots),
                 }
             return daily
         except Exception:
@@ -304,6 +351,23 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
     df = df[df["confidence"].isin(["n", "h", "nominal", "high"])].copy()
     df = df.drop_duplicates(subset=["latitude", "longitude", "acq_date", "acq_time"]).reset_index(drop=True)
 
+    # Filter titik panas statis non-karhutla (gunung api aktif, kilang, smelter, pabrik baja)
+    df, excl_audit = filter_nrt_static_hotspots(df)
+    if not excl_audit["filter_enabled"]:
+        print("  [FILTER NRT STATIS] NONAKTIF (FIRMS_EXCLUDE_STATIC_SOURCES=0).")
+    else:
+        total_excl = excl_audit["excluded_by_firms_type"] + excl_audit["excluded_by_static_site"]
+        if total_excl > 0:
+            print(
+                f"  [FILTER NRT STATIS] Mengecualikan {total_excl} dari {excl_audit['input_count']} titik panas "
+                f"non-karhutla (type!=0: {excl_audit['excluded_by_firms_type']}, "
+                f"sumber statis: {excl_audit['excluded_by_static_site']} -> {excl_audit['site_hits']})."
+            )
+        else:
+            print(
+                f"  [FILTER NRT STATIS] Aktif — 0 dari {excl_audit['input_count']} titik panas berada di radius eksklusi."
+            )
+
     old_hotspot_ids = fetch_existing_hotspot_ids(sb)
 
     if df.empty:
@@ -311,7 +375,7 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
             for i in range(0, len(old_hotspot_ids), 500):
                 sb.table("active_hotspots").delete().in_("id", old_hotspot_ids[i : i + 500]).execute()
         sb.table("active_hotspot_areas").delete().neq("province_id", "").execute()
-        print("  0 titik panas confidence nominal/high dalam 24 jam terakhir.")
+        print("  0 titik panas vegetasi aktif (confidence nominal/high) dalam 24 jam terakhir.")
         return
 
     df["pt_id"] = np.arange(len(df))
@@ -336,22 +400,38 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
         prov_joined = gpd.sjoin(pts_gdf, provs_buf, how="inner", predicate="within")
         prov_joined = prov_joined.drop_duplicates(subset=["pt_id"]).copy()
 
-        zones_buf = zones_gdf[["zone_id", "geometry"]].to_crs("+proj=cea")
-        zones_buf["geometry"] = zones_buf["geometry"].buffer(15000)
-        zones_buf = zones_buf.to_crs("EPSG:4326")
-
-        zone_matches = gpd.sjoin(
-            prov_joined[["pt_id", "geometry"]], zones_buf, how="left", predicate="within"
-        ).drop_duplicates(subset=["pt_id"])
+        # Cocokkan ke zona terdekat dalam radius ZONE_HOTSPOT_BUFFER_METERS (default 5 km, konsisten dgn training)
+        prov_cea = prov_joined[["pt_id", "geometry"]].to_crs("+proj=cea")
+        zones_cea = zones_gdf[["zone_id", "geometry"]].to_crs("+proj=cea")
+        zone_matches = (
+            gpd.sjoin_nearest(
+                prov_cea,
+                zones_cea,
+                how="left",
+                max_distance=ZONE_HOTSPOT_BUFFER_METERS,
+                distance_col="dist_m",
+            )
+            .sort_values("dist_m", na_position="last")
+            .drop_duplicates(subset=["pt_id"])
+        )
         zone_map = dict(zip(zone_matches["pt_id"], zone_matches["zone_id"]))
         prov_joined["zone_id"] = prov_joined["pt_id"].map(zone_map)
         joined = prov_joined
     else:
-        zones_buf = zones_gdf[["zone_id", "province_id", "geometry"]].to_crs("+proj=cea")
-        zones_buf["geometry"] = zones_buf["geometry"].buffer(15000)
-        zones_buf = zones_buf.to_crs("EPSG:4326")
-        joined = gpd.sjoin(pts_gdf, zones_buf, how="inner", predicate="within")
-        joined = joined.drop_duplicates(subset=["pt_id"])
+        pts_cea = pts_gdf.to_crs("+proj=cea")
+        zones_cea = zones_gdf[["zone_id", "province_id", "geometry"]].to_crs("+proj=cea")
+        joined_cea = (
+            gpd.sjoin_nearest(
+                pts_cea,
+                zones_cea,
+                how="inner",
+                max_distance=ZONE_HOTSPOT_BUFFER_METERS,
+                distance_col="dist_m",
+            )
+            .sort_values("dist_m", na_position="last")
+            .drop_duplicates(subset=["pt_id"])
+        )
+        joined = joined_cea.to_crs("EPSG:4326")
 
     hotspot_rows = []
     polys_by_prov = defaultdict(list)
@@ -413,23 +493,33 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
 
 
 def main():
+    # Runner GitHub Actions beroperasi dalam UTC; konversi eksplisit ke WIB (Asia/Jakarta, UTC+7)
+    # untuk logging & batas minimum tanggal valid nasional (WIB <= WITA <= WIT).
     now_utc = datetime.now(timezone.utc)
     now_wib = now_utc.astimezone(WIB)
     today_wib = now_wib.date()
-    is_afternoon_run = now_wib.hour >= 14
 
-    print(f"=== CRON INFERENSI KARHUTLA ({now_wib.strftime('%Y-%m-%d %H:%M WIB')}) ===")
-    print(f"Mode proteksi sore H+0: {'AKTIF' if is_afternoon_run else 'NONAKTIF (Cron Pagi)'}")
+    print(
+        f"=== CRON INFERENSI KARHUTLA "
+        f"(Runner: {now_utc.strftime('%Y-%m-%d %H:%M UTC')} | "
+        f"Jakarta: {now_wib.strftime('%Y-%m-%d %H:%M WIB')}) ==="
+    )
+    print(
+        f"Proteksi H+0 berbasis zona waktu lokal (WIB/WITA/WIT) & kelengkapan slot BMKG "
+        f"(min {MIN_FULL_DAY_BMKG_SLOTS}/8 slot): AKTIF"
+    )
 
     sb = create_client(SUPABASE_URL, SUPABASE_KEY)
-    artifact = joblib.load(MODEL_PATH)
+    artifact = load_model_artifact(MODEL_PATH)
     base_model = artifact["base_model"]
     calibrator = artifact["calibrator"]
     feature_cols = artifact["features"]
     decision_threshold = float(artifact.get("threshold", 0.18))
     print(
         f"Model aktif: {artifact.get('model_name')} [{artifact.get('scenario')}] | "
-        f"Threshold: {decision_threshold}"
+        f"Threshold: {decision_threshold} | "
+        f"sklearn(base={getattr(base_model, '_sklearn_version', 'n/a')}, "
+        f"calib={getattr(calibrator, '_sklearn_version', 'n/a')})"
     )
 
     spatial_profiles = {}
@@ -456,28 +546,35 @@ def main():
             "vpd_kpa": compute_vpd_kpa(t_c, rh_p),
         })
 
-    morning_h0_map = {}
-    if is_afternoon_run:
-        h0_resp = (
-            sb.table("daily_predictions")
-            .select("*")
-            .eq("horizon", 0)
-            .gte("forecast_date", today_wib.isoformat())
-            .execute()
-        )
-        morning_h0_map = {(r["zone_id"], r["forecast_date"]): r for r in h0_resp.data}
+    # Selalu muat baseline H+0 hari berjalan lintas WIB/WITA/WIT (tidak dibatasi jam WIB >= 14),
+    # sehingga tetap aman walau cron GitHub Actions tertunda melewati 00:00 WIB atau saat WITA/WIT
+    # sudah memasuki siang/sore lebih awal daripada WIB.
+    h0_cutoff = (now_utc.date() - timedelta(days=1)).isoformat()
+    h0_resp = (
+        sb.table("daily_predictions")
+        .select("*")
+        .eq("horizon", 0)
+        .gte("forecast_date", h0_cutoff)
+        .execute()
+    )
+    existing_h0_map = {
+        (r["zone_id"], str(r["forecast_date"])[:10]): r
+        for r in (h0_resp.data or [])
+    }
 
     session = requests.Session()
-    session.headers.update({"User-Agent": "KarhutlaRisk-DailyCron/2.1"})
+    session.headers.update({"User-Agent": "KarhutlaRisk-DailyCron/2.2"})
 
     feature_rows, meta_rows, today_buffer_updates = [], [], []
     interpolated_zones_cnt = 0
+    protected_h0_cnt = 0
 
     for idx, z in enumerate(zones, start=1):
         zid = z["zone_id"]
         local_tz = get_province_tz(z["province_id"])
-        local_today = now_utc.astimezone(local_tz).date()
-        local_is_afternoon = now_utc.astimezone(local_tz).hour >= 14
+        local_now = now_utc.astimezone(local_tz)
+        local_today = local_now.date()
+        local_is_afternoon = local_now.hour >= 12
 
         daily_bmkg = fetch_bmkg_forecast(session, z["adm4_code"])
         if not daily_bmkg:
@@ -489,15 +586,39 @@ def main():
             d_str = target_d.isoformat()
             w = daily_bmkg.get(d_str)
 
-            if h == 0 and local_is_afternoon and (zid, d_str) in morning_h0_map:
-                m0 = morning_h0_map[(zid, d_str)]
-                w = {
-                    "temp_max_c": float(m0["temp_max_c"]),
-                    "humidity_min_pct": float(m0["humidity_min_pct"]),
-                    "wind_speed_max_ms": float(m0["wind_speed_max_ms"]),
-                    "rain_mm": max(float(m0["rain_mm"]), float(w["rain_mm"])) if w else float(m0["rain_mm"]),
-                    "vpd_kpa": float(m0["vpd_kpa"]),
-                }
+            existing_m0 = existing_h0_map.get((zid, d_str)) if h == 0 else None
+            is_partial_day = (w is None) or (int(w.get("slot_count", 0)) < MIN_FULL_DAY_BMKG_SLOTS)
+
+            # Lindungi H+0 hari lokal berjalan apabila slot pagi/siang BMKG sudah mulai terpotong (< 6 slot)
+            # atau jam lokal sudah melewati tengah hari (>= 12:00 waktu setempat).
+            if h == 0 and existing_m0 is not None and (local_is_afternoon or is_partial_day):
+                if w is not None:
+                    t_merged = max(float(existing_m0["temp_max_c"]), float(w["temp_max_c"]))
+                    hu_merged = min(float(existing_m0["humidity_min_pct"]), float(w["humidity_min_pct"]))
+                    ws_merged = max(float(existing_m0["wind_speed_max_ms"]), float(w["wind_speed_max_ms"]))
+                    rain_merged = max(float(existing_m0["rain_mm"]), float(w["rain_mm"]))
+                    w = {
+                        "temp_max_c": round(t_merged, 2),
+                        "humidity_min_pct": round(hu_merged, 2),
+                        "wind_speed_max_ms": round(ws_merged, 2),
+                        "rain_mm": round(rain_merged, 2),
+                        "vpd_kpa": round(compute_vpd_kpa(t_merged, hu_merged), 4),
+                        "slot_count": int(w.get("slot_count", 0)),
+                    }
+                else:
+                    t_prev = float(existing_m0["temp_max_c"])
+                    hu_prev = float(existing_m0["humidity_min_pct"])
+                    w = {
+                        "temp_max_c": round(t_prev, 2),
+                        "humidity_min_pct": round(hu_prev, 2),
+                        "wind_speed_max_ms": round(float(existing_m0["wind_speed_max_ms"]), 2),
+                        "rain_mm": round(float(existing_m0["rain_mm"]), 2),
+                        "vpd_kpa": round(
+                            float(existing_m0.get("vpd_kpa") or compute_vpd_kpa(t_prev, hu_prev)), 4
+                        ),
+                        "slot_count": 0,
+                    }
+                protected_h0_cnt += 1
 
             if w:
                 horizon_items.append((h, target_d, w))
@@ -557,6 +678,10 @@ def main():
         if idx % 30 == 0 or idx == len(zones):
             print(f"  Progres BMKG: {idx}/{len(zones)} zona selesai...", flush=True)
 
+    if protected_h0_cnt > 0:
+        print(
+            f"  [INFO] Proteksi slot H+0 menggabungkan puncak cuaca harian pada {protected_h0_cnt} zona."
+        )
     if interpolated_zones_cnt > 0:
         print(
             f"  [INFO] Reindex kalender 30 hari mengisi celah tanggal bolong pada {interpolated_zones_cnt} zona."
@@ -588,6 +713,19 @@ def main():
 
         for i in range(0, len(pred_upserts), 500):
             sb.table("daily_predictions").upsert(pred_upserts[i : i + 500]).execute()
+
+        # Bersihkan baris prediksi basi per horizon (WIB adalah batas tanggal paling awal di Indonesia:
+        # today_wib <= today_wita <= today_wit), sehingga zona yang gagal fetch hari ini tidak menampilkan
+        # tanggal kemarin sebagai prediksi aktif.
+        for h_clean in (0, 1, 2):
+            min_valid_date = (today_wib + timedelta(days=h_clean)).isoformat()
+            (
+                sb.table("daily_predictions")
+                .delete()
+                .eq("horizon", h_clean)
+                .lt("forecast_date", min_valid_date)
+                .execute()
+            )
         print(f"Berhasil menyimpan {len(pred_upserts)} baris prediksi aktif ke Supabase.")
 
     if today_buffer_updates:

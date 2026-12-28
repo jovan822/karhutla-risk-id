@@ -1,10 +1,29 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { MapPin, Search, X } from 'lucide-react'
 import { formatPercent, getRiskStyle } from '../utils/riskHelpers'
 
-export default function SearchBar({ provinceSummaries, zones, predictions, horizon, onSelectProvince, onSelectZone }) {
+export default function SearchBar({
+  provinceSummaries,
+  zones,
+  predictions,
+  horizon,
+  activeThreshold = 0.22,
+  onSelectProvince,
+  onSelectZone,
+}) {
   const [query, setQuery] = useState('')
   const [open, setOpen] = useState(false)
+  const containerRef = useRef(null)
+
+  useEffect(() => {
+    const handlePointerDown = (event) => {
+      if (containerRef.current && !containerRef.current.contains(event.target)) {
+        setOpen(false)
+      }
+    }
+    document.addEventListener('pointerdown', handlePointerDown)
+    return () => document.removeEventListener('pointerdown', handlePointerDown)
+  }, [])
 
   const predMap = useMemo(() => {
     const m = new Map()
@@ -67,13 +86,16 @@ export default function SearchBar({ provinceSummaries, zones, predictions, horiz
   }
 
   return (
-    <div className="relative w-full max-w-sm">
+    <div ref={containerRef} className="relative w-full max-w-sm">
       <div className="flex items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/90 px-3 py-2 shadow-lg backdrop-blur-md focus-within:border-orange-500/80">
         <Search className="h-4 w-4 shrink-0 text-slate-400" />
         <input
           type="text"
           value={query}
           onFocus={() => setOpen(true)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setOpen(false)
+          }}
           onChange={(e) => {
             setQuery(e.target.value)
             setOpen(true)
@@ -104,7 +126,7 @@ export default function SearchBar({ provinceSummaries, zones, predictions, horiz
             </div>
           ) : (
             results.map((item) => {
-              const style = getRiskStyle(item.prob, item.isUrban)
+              const style = getRiskStyle(item.prob, item.isUrban, activeThreshold)
               return (
                 <button
                   key={`${item.type}-${item.id}`}

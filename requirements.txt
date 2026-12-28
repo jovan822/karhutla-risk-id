@@ -1,10 +1,14 @@
-requests
-pandas
-numpy
-joblib
-scikit-learn
-lightgbm
-geopandas
-shapely
-supabase
-python-dotenv
+# Paket inti ML & serialisasi artefak (dikunci selaras dengan models/winner_model.joblib)
+numpy==2.5.5
+scipy==1.18.1
+pandas==3.1.1
+joblib==1.6.0
+scikit-learn==1.9.1
+lightgbm==4.7.0
+
+# Dependensi geospasial & operasional pipeline harian (scripts/07_daily_inference_cron.py)
+geopandas>=1.0,<2.0
+shapely>=2.0,<3.0
+requests>=2.31,<3.0
+supabase>=2.0,<3.0
+python-dotenv>=1.0,<2.0

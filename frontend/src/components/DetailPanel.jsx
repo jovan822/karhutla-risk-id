@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  computeHotspotUnionArea,
   formatDateId,
   formatPercent,
   getRiskStyle,
@@ -75,6 +76,15 @@ export default function DetailPanel({
         (h) => normalizeProvId(h.province_id) === normalizeProvId(prov?.province_id)
       )
 
+  const zoneUnionArea = isZoneView ? computeHotspotUnionArea(zoneHotspots) : null
+  const displayHotspotCount = isZoneView ? zoneHotspots.length : prov?.hotspotCount ?? 0
+  const displayUnionHa = isZoneView
+    ? zoneUnionArea.areaHa
+    : Number(prov?.unionAreaHa ?? 0)
+  const displayUnionKm2 = isZoneView
+    ? zoneUnionArea.areaKm2
+    : Number(prov?.unionAreaKm2 ?? 0)
+
   return (
     <aside className="fixed bottom-3 right-3 top-20 z-[1150] flex w-[360px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-950/95 shadow-2xl backdrop-blur-xl">
       {/* Header */}
@@ -91,12 +101,12 @@ export default function DetailPanel({
             </button>
           )}
           <h2 className="truncate text-lg font-bold text-white">
-            {isZoneView ? `Kec. ${selectedZone.kecamatan_name}` : prov.name}
+            {isZoneView ? `Kec. ${selectedZone.kecamatan_name}` : prov?.name || '—'}
           </h2>
           <p className="truncate text-xs text-slate-400">
             {isZoneView
               ? `${selectedZone.kabupaten_name}, ${selectedZone.province_name}`
-              : `Kode Provinsi ${prov.province_id} • ${prov.zones.length} zona pantauan`}
+              : `Kode Provinsi ${prov?.province_id || '—'} • ${prov?.zones?.length ?? 0} zona pantauan`}
           </p>
         </div>
         <button
@@ -278,7 +288,7 @@ export default function DetailPanel({
             </div>
           </div>
 
-          {zoneHotspots.length === 0 && (isZoneView || (prov?.hotspotCount ?? 0) === 0) ? (
+          {displayHotspotCount === 0 ? (
             <p className="mt-2 text-xs text-slate-400">
               0 titik panas aktif (confidence nominal/high) terdeteksi dalam 24 jam terakhir.
             </p>
@@ -287,21 +297,17 @@ export default function DetailPanel({
               <div className="rounded-lg border border-red-500/20 bg-red-950/40 p-2.5">
                 <div className="text-[11px] text-red-300/80">Jumlah Piksel VIIRS</div>
                 <div className="mt-0.5 text-lg font-bold text-red-300">
-                  {isZoneView ? zoneHotspots.length : prov.hotspotCount} titik
+                  {displayHotspotCount} titik
                 </div>
               </div>
               <div className="rounded-lg border border-orange-500/20 bg-orange-950/40 p-2.5">
                 <div className="text-[11px] text-orange-300/80">Luas Unik (Union)</div>
                 <div className="mt-0.5 text-lg font-bold text-orange-300">
-                  {isZoneView
-                    ? `${(zoneHotspots.length * 14.06).toFixed(1)} ha`
-                    : `${Number(prov.unionAreaHa).toFixed(1)} ha`}
+                  {displayUnionHa.toFixed(1)} ha
                 </div>
-                {!isZoneView && (
-                  <div className="text-[10px] text-slate-400">
-                    ({Number(prov.unionAreaKm2).toFixed(2)} km²)
-                  </div>
-                )}
+                <div className="text-[10px] text-slate-400">
+                  ({displayUnionKm2.toFixed(2)} km²{isZoneView ? ' • zona' : ''})
+                </div>
               </div>
             </div>
           )}
