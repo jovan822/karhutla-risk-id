@@ -87,9 +87,6 @@ export default function MapView({
     [provinceSummaries, activeThreshold, selectedProvinceId, isZoomedIn]
   )
 
-  const provStyleRef = useRef(getProvinceFeatureStyle)
-  provStyleRef.current = getProvinceFeatureStyle
-
   // 1. Inisialisasi peta Leaflet & muat plugin leaflet.heat secara aman di Vite
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return
@@ -171,7 +168,12 @@ export default function MapView({
     }
 
     const layer = L.geoJSON(provincesGeo, {
-      style: (feature) => provStyleRef.current(feature),
+      style: {
+        fillColor: '#334155',
+        fillOpacity: 0.5,
+        color: '#64748b',
+        weight: 1,
+      },
       onEachFeature: (feature, fLayer) => {
         const pid = normalizeProvId(feature.properties.province_id)
         const summary = provinceSummaries.get(pid)
@@ -214,7 +216,7 @@ export default function MapView({
     if (provLayerRef.current) {
       provLayerRef.current.setStyle(getProvinceFeatureStyle)
     }
-  }, [getProvinceFeatureStyle])
+  }, [getProvinceFeatureStyle, provincesGeo, provinceSummaries, horizon])
 
   // 4a. Layer Zoom-In Progresif: Poligon Kecamatan + Label Nama (muncul saat zoom >= 7)
   useEffect(() => {
