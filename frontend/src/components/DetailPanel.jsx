@@ -86,9 +86,13 @@ export default function DetailPanel({
     : Number(prov?.unionAreaKm2 ?? 0)
 
   return (
-    <aside className="fixed bottom-3 right-3 top-20 z-[1150] flex w-[360px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-950/95 shadow-2xl backdrop-blur-xl">
+    <aside className="fixed bottom-0 left-0 right-0 top-auto z-[1150] flex max-h-[76vh] w-full flex-col overflow-hidden rounded-t-2xl border border-slate-700/80 bg-slate-950/95 shadow-2xl backdrop-blur-xl sm:bottom-3 sm:left-auto sm:right-3 sm:top-20 sm:max-h-none sm:w-[360px] sm:max-w-[calc(100vw-24px)] sm:rounded-2xl">
+      {/* Indikator bottom-sheet khusus layar mobile */}
+      <div className="flex justify-center pt-2 sm:hidden">
+        <span className="h-1 w-10 rounded-full bg-slate-700" />
+      </div>
       {/* Header */}
-      <div className="flex items-start justify-between gap-2 border-b border-slate-800 px-4 py-3.5">
+      <div className="flex items-start justify-between gap-2 border-b border-slate-800 px-4 py-3 sm:py-3.5">
         <div className="min-w-0">
           {isZoneView && prov && (
             <button

@@ -1,16 +1,19 @@
-# React + Vite
+# HotspotRiskID Frontend
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+Aplikasi peta interaktif berbasis **React 19**, **Vite**, **Tailwind CSS v4**, dan **Leaflet** untuk memvisualisasikan prediksi probabilitas risiko karhutla H+0 s.d. H+2 serta titik panas aktif 24 jam NASA FIRMS dari Supabase.
 
-Currently, two official plugins are available:
+## Menjalankan Secara Lokal
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+```bash
+cp .env.example .env
+# Isi VITE_SUPABASE_URL dan VITE_SUPABASE_ANON_KEY (gunakan anon/publishable key)
+npm ci
+npm run dev
+```
 
-## React Compiler
+## Skrip Tersedia
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
-
-## Expanding the ESLint configuration
-
-If you are developing a production application, we recommend using TypeScript with type-aware lint rules enabled. Check out the [TS template](https://github.com/vitejs/vite/tree/main/packages/create-vite/template-react-ts) for information on how to integrate TypeScript and [`typescript-eslint`](https://typescript-eslint.io) in your project.
+- `npm run dev` — Menjalankan server pengembangan Vite
+- `npm test` — Menjalankan unit test utilitas (`node --test tests/*.test.mjs`)
+- `npm run lint` — Memeriksa kualitas kode dengan ESLint
+- `npm run build` — Membangun bundle produksi ke `dist/`

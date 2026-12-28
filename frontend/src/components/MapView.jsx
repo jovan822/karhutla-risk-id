@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import {
   escapeHtml,
@@ -43,6 +43,7 @@ export default function MapView({
   flyTarget,
   onSelectProvince,
   onSelectZone,
+  onNeedZonesGeo,
 }) {
   const containerRef = useRef(null)
   const mapRef = useRef(null)
@@ -50,6 +51,7 @@ export default function MapView({
   const labelTileLayerRef = useRef(null)
   const provLayerRef = useRef(null)
   const zoneLayerRef = useRef(null)
+  const zonePolyLayerRef = useRef(null)
   const heatLayerRef = useRef(null)
   const hotspotLayerRef = useRef(null)
 
@@ -58,6 +60,32 @@ export default function MapView({
 
   const isZoomedIn = zoomLevel >= 7
   const isPixelHotspotMode = zoomLevel >= 8
+
+  // Lazy-load GeoJSON poligon kecamatan hanya ketika pengguna masuk ke zoom >= 7
+  useEffect(() => {
+    if (isZoomedIn && !zonesGeo && typeof onNeedZonesGeo === 'function') {
+      onNeedZonesGeo()
+    }
+  }, [isZoomedIn, zonesGeo, onNeedZonesGeo])
+
+  const getProvinceFeatureStyle = useCallback(
+    (feature) => {
+      const pid = normalizeProvId(feature.properties.province_id)
+      const summary = provinceSummaries.get(pid)
+      const isUrban = Boolean(summary?.is_urban_masked || feature.properties.is_urban_masked)
+      const st = getRiskStyle(summary?.maxProb ?? null, isUrban, activeThreshold)
+      const isSelected = selectedProvinceId === pid
+
+      return {
+        fillColor: st.fill,
+        fillOpacity: isZoomedIn ? 0.18 : isSelected ? 0.8 : 0.62,
+        color: isSelected ? '#ffffff' : st.stroke,
+        weight: isSelected ? 2.5 : 1,
+        dashArray: isUrban ? '4 4' : null,
+      }
+    },
+    [provinceSummaries, activeThreshold, selectedProvinceId, isZoomedIn]
+  )
 
   // 1. Inisialisasi peta Leaflet & muat plugin leaflet.heat secara aman di Vite
   useEffect(() => {
@@ -130,7 +158,7 @@ export default function MapView({
     }).addTo(map)
   }, [basemap])
 
-  // 3. Layer Koroplet 38 Provinsi
+  // 3a. Bangun Layer Koroplet 38 Provinsi (hanya saat data/horizon berubah — tidak rebuild saat klik)
   useEffect(() => {
     const map = mapRef.current
     if (!map || !provincesGeo) return
@@ -140,20 +168,11 @@ export default function MapView({
     }
 
     const layer = L.geoJSON(provincesGeo, {
-      style: (feature) => {
-        const pid = normalizeProvId(feature.properties.province_id)
-        const summary = provinceSummaries.get(pid)
-        const isUrban = Boolean(summary?.is_urban_masked || feature.properties.is_urban_masked)
-        const st = getRiskStyle(summary?.maxProb ?? null, isUrban, activeThreshold)
-        const isSelected = selectedProvinceId === pid
-
-        return {
-          fillColor: st.fill,
-          fillOpacity: isZoomedIn ? 0.18 : isSelected ? 0.8 : 0.62,
-          color: isSelected ? '#ffffff' : st.stroke,
-          weight: isSelected ? 2.5 : 1,
-          dashArray: isUrban ? '4 4' : null,
-        }
+      style: {
+        fillColor: '#334155',
+        fillOpacity: 0.5,
+        color: '#64748b',
+        weight: 1,
       },
       onEachFeature: (feature, fLayer) => {
         const pid = normalizeProvId(feature.properties.province_id)
@@ -190,17 +209,16 @@ export default function MapView({
     }).addTo(map)
 
     provLayerRef.current = layer
-  }, [
-    provincesGeo,
-    provinceSummaries,
-    activeThreshold,
-    horizon,
-    selectedProvinceId,
-    isZoomedIn,
-    onSelectProvince,
-  ])
+  }, [provincesGeo, provinceSummaries, activeThreshold, horizon, onSelectProvince])
 
-  // 4. Layer Zoom-In Progresif: Poligon Kecamatan + Label Nama (muncul saat zoom >= 7)
+  // 3b. Perbarui gaya poligon provinsi secara instan via setStyle() tanpa rebuild GeoJSON
+  useEffect(() => {
+    if (provLayerRef.current) {
+      provLayerRef.current.setStyle(getProvinceFeatureStyle)
+    }
+  }, [getProvinceFeatureStyle, provincesGeo, provinceSummaries, horizon])
+
+  // 4a. Layer Zoom-In Progresif: Poligon Kecamatan + Label Nama (muncul saat zoom >= 7)
   useEffect(() => {
     const map = mapRef.current
     if (!map) return
@@ -208,6 +226,7 @@ export default function MapView({
     if (zoneLayerRef.current) {
       map.removeLayer(zoneLayerRef.current)
       zoneLayerRef.current = null
+      zonePolyLayerRef.current = null
     }
 
     if (!zonesGeo || !isZoomedIn) return
@@ -225,13 +244,11 @@ export default function MapView({
         const zid = feature.properties.zone_id
         const pred = predByZone.get(zid)
         const st = getRiskStyle(pred?.prob_calibrated ?? null, false, activeThreshold)
-        const isPicked = selectedZone?.zone_id === zid
-
         return {
           fillColor: st.fill,
-          fillOpacity: isPicked ? 0.82 : 0.62,
-          color: isPicked ? '#ffffff' : '#0f172a',
-          weight: isPicked ? 2.5 : 1.2,
+          fillOpacity: 0.62,
+          color: '#0f172a',
+          weight: 1.2,
         }
       },
       onEachFeature: (feature, fLayer) => {
@@ -282,7 +299,30 @@ export default function MapView({
     polyLayer.addTo(group)
     group.addTo(map)
     zoneLayerRef.current = group
-  }, [zonesGeo, zones, predictions, activeThreshold, horizon, isZoomedIn, selectedZone, onSelectZone])
+    zonePolyLayerRef.current = polyLayer
+  }, [zonesGeo, zones, predictions, activeThreshold, horizon, isZoomedIn, onSelectZone])
+
+  // 4b. Sorot kecamatan terpilih secara instan via setStyle() tanpa rebuild 148 poligon & label
+  useEffect(() => {
+    if (!zonePolyLayerRef.current) return
+    const predByZone = new Map()
+    for (const p of predictions) {
+      if (Number(p.horizon) === Number(horizon)) predByZone.set(p.zone_id, p)
+    }
+
+    zonePolyLayerRef.current.setStyle((feature) => {
+      const zid = feature.properties.zone_id
+      const pred = predByZone.get(zid)
+      const st = getRiskStyle(pred?.prob_calibrated ?? null, false, activeThreshold)
+      const isPicked = selectedZone?.zone_id === zid
+      return {
+        fillColor: st.fill,
+        fillOpacity: isPicked ? 0.82 : 0.62,
+        color: isPicked ? '#ffffff' : '#0f172a',
+        weight: isPicked ? 2.5 : 1.2,
+      }
+    })
+  }, [selectedZone, predictions, horizon, activeThreshold, isZoomedIn, zonesGeo])
 
   // 5. Layer Heatmap (leaflet.heat) dengan skala gradien selaras threshold dinamis
   useEffect(() => {
@@ -423,8 +463,8 @@ export default function MapView({
       <div ref={containerRef} className="h-full w-full" />
 
       {/* Indikator Level Zoom Detail di Kiri Bawah (di atas tombol +/-) */}
-      <div className="pointer-events-none fixed bottom-24 left-3 z-[1050] rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-300 shadow-lg backdrop-blur-md">
-        {zoomLevel >= 7 ? (
+      <div className="pointer-events-none fixed bottom-24 left-3 z-[1050] hidden rounded-lg border border-slate-700/80 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-300 shadow-lg backdrop-blur-md sm:block">
+        {isZoomedIn ? (
           <span className="font-medium text-orange-300">
             Mode Detail Kecamatan Aktif (Zoom {zoomLevel})
           </span>

@@ -30,12 +30,6 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
   const [selectedId, setSelectedId] = useState(null)
 
   useEffect(() => {
-    if (activeWinner && (!selectedId || !evaluations.some((m) => m.id === selectedId))) {
-      setSelectedId(activeWinner.id)
-    }
-  }, [activeWinner, evaluations, selectedId])
-
-  useEffect(() => {
     if (!open) return undefined
     const handleKeyDown = (event) => {
       if (event.key === 'Escape') onClose()
