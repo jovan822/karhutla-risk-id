@@ -31,6 +31,7 @@ const STALE_DATA_THRESHOLD_MS = 24 * 60 * 60 * 1000
 export default function App() {
   const [loading, setLoading] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
+  const [isDataStale, setIsDataStale] = useState(false)
 
   const [provinces, setProvinces] = useState([])
   const [zones, setZones] = useState([])
@@ -71,9 +72,11 @@ export default function App() {
     }
   }, [zonesGeo])
 
-  const loadAllData = useCallback(async () => {
-    setLoading(true)
-    setErrorMsg('')
+  const loadAllData = useCallback(async ({ resetStatus = true } = {}) => {
+    if (resetStatus) {
+      setLoading(true)
+      setErrorMsg('')
+    }
     try {
       if (!isSupabaseConfigured || !supabase) {
         throw new Error(
@@ -136,13 +139,22 @@ export default function App() {
         }
       }
 
+      const latestPreds = Array.from(latestPredMap.values())
+      const newestUpdatedAt = latestPreds.reduce(
+        (max, p) => (p.updated_at && p.updated_at > max ? p.updated_at : max),
+        ''
+      )
+      const newestMs = newestUpdatedAt ? new Date(newestUpdatedAt).getTime() : NaN
+      const stale = !Number.isNaN(newestMs) && Date.now() - newestMs > STALE_DATA_THRESHOLD_MS
+
       setProvinces(provRes.data || [])
       setZones(zoneRes.data || [])
-      setPredictions(Array.from(latestPredMap.values()))
+      setPredictions(latestPreds)
       setActiveHotspots(hsRes.data || [])
       setHotspotAreas(hsAreaRes.data || [])
       setEvaluations(evalRes.data || [])
       setProvincesGeo(provGeoJson)
+      setIsDataStale(stale)
     } catch (err) {
       setErrorMsg(
         err?.message ||
@@ -154,7 +166,10 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    loadAllData()
+    const timer = window.setTimeout(() => {
+      loadAllData({ resetStatus: false })
+    }, 0)
+    return () => window.clearTimeout(timer)
   }, [loadAllData])
 
   const winnerModel = useMemo(
@@ -200,13 +215,6 @@ export default function App() {
     )
     return latest || null
   }, [predictions])
-
-  const isDataStale = useMemo(() => {
-    if (!lastUpdated) return false
-    const updatedMs = new Date(lastUpdated).getTime()
-    if (Number.isNaN(updatedMs)) return false
-    return Date.now() - updatedMs > STALE_DATA_THRESHOLD_MS
-  }, [lastUpdated])
 
   const handleSelectProvince = useCallback(
     (pid) => {
@@ -272,7 +280,7 @@ export default function App() {
           <p className="mt-2 text-xs leading-relaxed text-slate-300">{errorMsg}</p>
           <button
             type="button"
-            onClick={loadAllData}
+            onClick={() => loadAllData()}
             className="mt-4 inline-flex items-center gap-2 rounded-xl bg-orange-500 px-4 py-2 text-xs font-semibold text-white hover:bg-orange-600"
           >
             <RefreshCw className="h-3.5 w-3.5" /> Coba Lagi
