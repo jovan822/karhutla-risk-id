@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   BarChart3,
+  Clock,
   Flame,
   Layers,
+  ListOrdered,
   Loader2,
   Map as MapIcon,
   RefreshCw,
   Satellite,
+  X,
 } from 'lucide-react'
 import { isSupabaseConfigured, supabase } from './lib/supabase'
 import MapView from './components/MapView'
@@ -23,6 +26,8 @@ import {
   normalizeProvId,
 } from './utils/riskHelpers'
 
+const STALE_DATA_THRESHOLD_MS = 24 * 60 * 60 * 1000
+
 export default function App() {
   const [loading, setLoading] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
@@ -35,6 +40,7 @@ export default function App() {
   const [evaluations, setEvaluations] = useState([])
   const [provincesGeo, setProvincesGeo] = useState(null)
   const [zonesGeo, setZonesGeo] = useState(null)
+  const zonesGeoLoadingRef = useRef(false)
 
   const [horizon, setHorizon] = useState(0)
   const [showHeatmap, setShowHeatmap] = useState(true)
@@ -45,6 +51,25 @@ export default function App() {
   const [selectedZone, setSelectedZone] = useState(null)
   const [flyTarget, setFlyTarget] = useState(null)
   const [evalModalOpen, setEvalModalOpen] = useState(false)
+  const [mobileInfoOpen, setMobileInfoOpen] = useState(false)
+
+  // Lazy-load poligon kecamatan (601 KB) hanya saat dibutuhkan (zoom >= 7 atau pilih kecamatan)
+  const ensureZonesGeoLoaded = useCallback(async () => {
+    if (zonesGeo || zonesGeoLoadingRef.current) return
+    zonesGeoLoadingRef.current = true
+    try {
+      const resp = await fetch('/data/monitoring_zones.geojson')
+      if (!resp.ok) {
+        throw new Error(`Gagal memuat poligon kecamatan (HTTP ${resp.status}).`)
+      }
+      const geo = await resp.json()
+      setZonesGeo(geo)
+    } catch (err) {
+      console.warn('Lazy-load monitoring_zones.geojson gagal:', err)
+    } finally {
+      zonesGeoLoadingRef.current = false
+    }
+  }, [zonesGeo])
 
   const loadAllData = useCallback(async () => {
     setLoading(true)
@@ -64,7 +89,6 @@ export default function App() {
         hsAreaRes,
         evalRes,
         provGeoResp,
-        zoneGeoResp,
       ] = await Promise.all([
         supabase.from('provinces').select('*').order('name'),
         supabase.from('monitoring_zones').select('*'),
@@ -82,7 +106,6 @@ export default function App() {
         supabase.from('active_hotspot_areas').select('*'),
         supabase.from('model_evaluations').select('*').order('id'),
         fetch('/data/provinces_38.geojson'),
-        fetch('/data/monitoring_zones.geojson'),
       ])
 
       const firstErr =
@@ -96,16 +119,13 @@ export default function App() {
         throw new Error(firstErr.message)
       }
 
-      if (!provGeoResp.ok || !zoneGeoResp.ok) {
+      if (!provGeoResp.ok) {
         throw new Error(
-          `Gagal memuat aset peta GeoJSON (status ${provGeoResp.status} / ${zoneGeoResp.status}).`
+          `Gagal memuat aset peta GeoJSON provinsi (status ${provGeoResp.status}).`
         )
       }
 
-      const [provGeoJson, zoneGeoJson] = await Promise.all([
-        provGeoResp.json(),
-        zoneGeoResp.json(),
-      ])
+      const provGeoJson = await provGeoResp.json()
 
       // Ambil baris tanggal terbaru per (zone_id, horizon) agar aman lintas WIB/WITA/WIT
       const latestPredMap = new Map()
@@ -123,7 +143,6 @@ export default function App() {
       setHotspotAreas(hsAreaRes.data || [])
       setEvaluations(evalRes.data || [])
       setProvincesGeo(provGeoJson)
-      setZonesGeo(zoneGeoJson)
     } catch (err) {
       setErrorMsg(
         err?.message ||
@@ -182,11 +201,19 @@ export default function App() {
     return latest || null
   }, [predictions])
 
+  const isDataStale = useMemo(() => {
+    if (!lastUpdated) return false
+    const updatedMs = new Date(lastUpdated).getTime()
+    if (Number.isNaN(updatedMs)) return false
+    return Date.now() - updatedMs > STALE_DATA_THRESHOLD_MS
+  }, [lastUpdated])
+
   const handleSelectProvince = useCallback(
     (pid) => {
       const cleanId = normalizeProvId(pid)
       setSelectedProvinceId(cleanId)
       setSelectedZone(null)
+      setMobileInfoOpen(false)
       const prov = provinceSummaries.get(cleanId)
       if (prov?.centroid_lat && prov?.centroid_lon) {
         setFlyTarget({
@@ -200,17 +227,22 @@ export default function App() {
     [provinceSummaries]
   )
 
-  const handleSelectZone = useCallback((zoneObj) => {
-    if (!zoneObj) return
-    setSelectedProvinceId(normalizeProvId(zoneObj.province_id))
-    setSelectedZone(zoneObj)
-    setFlyTarget({
-      lat: Number(zoneObj.lat),
-      lon: Number(zoneObj.lon),
-      zoom: 10,
-      ts: Date.now(),
-    })
-  }, [])
+  const handleSelectZone = useCallback(
+    (zoneObj) => {
+      if (!zoneObj) return
+      ensureZonesGeoLoaded()
+      setSelectedProvinceId(normalizeProvId(zoneObj.province_id))
+      setSelectedZone(zoneObj)
+      setMobileInfoOpen(false)
+      setFlyTarget({
+        lat: Number(zoneObj.lat),
+        lon: Number(zoneObj.lon),
+        zoom: 10,
+        ts: Date.now(),
+      })
+    },
+    [ensureZonesGeoLoaded]
+  )
 
   const selectedProvince = selectedProvinceId
     ? provinceSummaries.get(selectedProvinceId) || null
@@ -270,6 +302,7 @@ export default function App() {
         flyTarget={flyTarget}
         onSelectProvince={handleSelectProvince}
         onSelectZone={handleSelectZone}
+        onNeedZonesGeo={ensureZonesGeoLoaded}
       />
 
       {/* Top Floating Navbar / HUD */}
@@ -382,7 +415,18 @@ export default function App() {
         </div>
       </header>
 
-      {/* Panel Kiri: Peringkat 5 Provinsi Risiko Tertinggi */}
+      {/* Banner Peringatan Data Basi (> 24 jam) */}
+      {isDataStale && (
+        <div className="fixed left-1/2 top-20 z-[1180] flex -translate-x-1/2 items-center gap-2 rounded-xl border border-amber-500/50 bg-amber-950/90 px-3.5 py-2 text-xs text-amber-200 shadow-xl backdrop-blur-md">
+          <Clock className="h-4 w-4 shrink-0 text-amber-400" />
+          <span>
+            Data prediksi terakhir diperbarui{' '}
+            <strong>{formatDateTimeWib(lastUpdated)}</strong> (&gt;24 jam lalu).
+          </span>
+        </div>
+      )}
+
+      {/* Panel Kiri (Desktop): Peringkat 5 Provinsi Risiko Tertinggi */}
       <aside className="fixed left-3 top-20 z-[1050] hidden w-64 rounded-2xl border border-slate-700/80 bg-slate-900/90 p-3.5 shadow-xl backdrop-blur-md lg:block">
         <div className="flex items-center justify-between">
           <h3 className="text-xs font-bold uppercase tracking-wider text-slate-300">
@@ -436,7 +480,88 @@ export default function App() {
         </div>
       </aside>
 
-      {/* Legenda Risiko Dinamis (Kiri Bawah di samping kontrol Zoom) */}
+      {/* Tombol Akses Top 5 Risiko & Legenda Khusus Layar Mobile/Tablet (< lg) */}
+      {!selectedProvince && !selectedZone && (
+        <button
+          type="button"
+          onClick={() => setMobileInfoOpen((v) => !v)}
+          className="fixed bottom-4 right-3 z-[1080] inline-flex items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/95 px-3.5 py-2.5 text-xs font-semibold text-slate-100 shadow-xl backdrop-blur-md transition hover:border-orange-500/60 lg:hidden"
+        >
+          <ListOrdered className="h-4 w-4 text-orange-400" />
+          <span>Top 5 &amp; Legenda</span>
+        </button>
+      )}
+
+      {/* Drawer Mobile/Tablet untuk Top 5 Risiko, Waktu Update & Legenda */}
+      {mobileInfoOpen && (
+        <div className="fixed inset-x-3 bottom-16 z-[1160] max-h-[70vh] overflow-y-auto rounded-2xl border border-slate-700/80 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-xl lg:hidden">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xs font-bold uppercase tracking-wider text-slate-200">
+              Top 5 Risiko (H+{horizon}) &amp; Legenda
+            </h3>
+            <button
+              type="button"
+              onClick={() => setMobileInfoOpen(false)}
+              aria-label="Tutup panel ringkasan"
+              className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="mt-2.5 space-y-1.5">
+            {topRiskProvinces.length === 0 ? (
+              <div className="py-2 text-center text-xs text-slate-400">
+                Belum ada data untuk H+{horizon}.
+              </div>
+            ) : (
+              topRiskProvinces.map((p, idx) => {
+                const st = getRiskStyle(p.maxProb, false, activeThreshold)
+                return (
+                  <button
+                    key={p.province_id}
+                    type="button"
+                    onClick={() => handleSelectProvince(p.province_id)}
+                    className="flex w-full items-center justify-between gap-2 rounded-xl border border-slate-800 bg-slate-950/70 px-3 py-2 text-left transition hover:border-slate-700"
+                  >
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="text-[11px] font-bold text-slate-500">#{idx + 1}</span>
+                      <span className="truncate text-xs font-medium text-slate-100">{p.name}</span>
+                    </div>
+                    <span
+                      className={`shrink-0 rounded-full border px-2 py-0.5 text-[11px] font-bold ${st.badgeBg}`}
+                    >
+                      {formatPercent(p.maxProb, 0)}
+                    </span>
+                  </button>
+                )
+              })
+            )}
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-1.5 border-t border-slate-800 pt-3 text-[11px] text-slate-300">
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full bg-emerald-500" /> Rendah (&lt;{pctSedang}%)
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full bg-yellow-400" /> Sedang ({pctSedang}–{pctTinggi - 1}%)
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full bg-orange-500" /> Tinggi ({pctTinggi}–{pctEkstrem - 1}%)
+            </span>
+            <span className="flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-full bg-red-600" /> Ekstrem (≥{pctEkstrem}%)
+            </span>
+          </div>
+
+          <div className="mt-3 border-t border-slate-800 pt-2.5 text-[11px] text-slate-400">
+            Pembaruan BMKG terakhir:{' '}
+            <strong className="text-slate-200">{formatDateTimeWib(lastUpdated)}</strong>
+          </div>
+        </div>
+      )}
+
+      {/* Legenda Risiko Dinamis (Kiri Bawah di samping kontrol Zoom — Desktop/Tablet) */}
       <div className="fixed bottom-3 left-14 z-[1050] hidden items-center gap-3 rounded-xl border border-slate-700/80 bg-slate-900/90 px-3.5 py-2 text-[11px] text-slate-200 shadow-lg backdrop-blur-md md:flex">
         <span className="font-semibold text-slate-400">Risiko:</span>
         <span className="flex items-center gap-1.5">
