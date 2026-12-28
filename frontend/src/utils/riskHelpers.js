@@ -120,6 +120,89 @@ export function formatDateTimeWib(isoStr) {
   }
 }
 
+export function escapeHtml(value) {
+  if (value === null || value === undefined) return ''
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
+
+/**
+ * Menghitung luas gabungan geometris (geometric union) dari kotak piksel VIIRS 375m
+ * menggunakan proyeksi equal-area silindris (setara +proj=cea di backend) agar piksel
+ * yang bertumpuk tidak terhitung ganda pada level kecamatan.
+ */
+export function computeHotspotUnionArea(hotspots, halfDeg = 0.00169) {
+  if (!Array.isArray(hotspots) || hotspots.length === 0) {
+    return { areaKm2: 0, areaHa: 0 }
+  }
+
+  const R = 6371007.2
+  const DEG2RAD = Math.PI / 180
+  const rects = []
+  const xSet = new Set()
+
+  for (const h of hotspots) {
+    const lat = Number(h?.lat)
+    const lon = Number(h?.lon)
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue
+
+    const x1 = R * (lon - halfDeg) * DEG2RAD
+    const x2 = R * (lon + halfDeg) * DEG2RAD
+    const y1 = R * Math.sin((lat - halfDeg) * DEG2RAD)
+    const y2 = R * Math.sin((lat + halfDeg) * DEG2RAD)
+
+    rects.push({ x1, x2, y1: Math.min(y1, y2), y2: Math.max(y1, y2) })
+    xSet.add(x1)
+    xSet.add(x2)
+  }
+
+  if (rects.length === 0) return { areaKm2: 0, areaHa: 0 }
+
+  const xs = Array.from(xSet).sort((a, b) => a - b)
+  let totalAreaM2 = 0
+
+  for (let i = 0; i < xs.length - 1; i += 1) {
+    const xLeft = xs[i]
+    const xRight = xs[i + 1]
+    const dx = xRight - xLeft
+    if (dx <= 0) continue
+
+    const yIntervals = []
+    for (const r of rects) {
+      if (r.x1 <= xLeft && r.x2 >= xRight) {
+        yIntervals.push([r.y1, r.y2])
+      }
+    }
+    if (yIntervals.length === 0) continue
+
+    yIntervals.sort((a, b) => a[0] - b[0])
+    let coveredY = 0
+    let [curStart, curEnd] = yIntervals[0]
+    for (let j = 1; j < yIntervals.length; j += 1) {
+      const [nextStart, nextEnd] = yIntervals[j]
+      if (nextStart <= curEnd) {
+        if (nextEnd > curEnd) curEnd = nextEnd
+      } else {
+        coveredY += curEnd - curStart
+        curStart = nextStart
+        curEnd = nextEnd
+      }
+    }
+    coveredY += curEnd - curStart
+    totalAreaM2 += dx * coveredY
+  }
+
+  const areaKm2 = totalAreaM2 / 1e6
+  return {
+    areaKm2: Number(areaKm2.toFixed(4)),
+    areaHa: Number((areaKm2 * 100).toFixed(2)),
+  }
+}
+
 export const SPATIAL_PLAN_B_FEATURES = new Set([
   'area_km2',
   'hist_fire_density',

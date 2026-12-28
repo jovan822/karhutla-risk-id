@@ -17,20 +17,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.14
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.14"
           cache: "pip"
+          cache-dependency-path: "requirements.txt"
 
       - name: Install dependencies
         run: |
-          pip install --upgrade pip
-          pip install pandas numpy scikit-learn lightgbm joblib geopandas shapely requests supabase python-dotenv
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
 
       - name: Run daily BMKG forecast & FIRMS inference
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           FIRMS_MAP_KEY: ${{ secrets.FIRMS_MAP_KEY }}
+          FIRMS_EXCLUDE_STATIC_SOURCES: ${{ vars.FIRMS_EXCLUDE_STATIC_SOURCES || '1' }}
         run: python scripts/07_daily_inference_cron.py

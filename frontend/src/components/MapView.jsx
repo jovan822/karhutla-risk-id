@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import {
+  escapeHtml,
   formatPercent,
   getRiskStyle,
   getRiskThresholds,
@@ -54,6 +55,9 @@ export default function MapView({
 
   const [zoomLevel, setZoomLevel] = useState(INDONESIA_ZOOM)
   const [heatReady, setHeatReady] = useState(false)
+
+  const isZoomedIn = zoomLevel >= 7
+  const isPixelHotspotMode = zoomLevel >= 8
 
   // 1. Inisialisasi peta Leaflet & muat plugin leaflet.heat secara aman di Vite
   useEffect(() => {
@@ -135,8 +139,6 @@ export default function MapView({
       map.removeLayer(provLayerRef.current)
     }
 
-    const isZoomedIn = zoomLevel >= 7
-
     const layer = L.geoJSON(provincesGeo, {
       style: (feature) => {
         const pid = normalizeProvId(feature.properties.province_id)
@@ -156,17 +158,20 @@ export default function MapView({
       onEachFeature: (feature, fLayer) => {
         const pid = normalizeProvId(feature.properties.province_id)
         const summary = provinceSummaries.get(pid)
-        const name = summary?.name || feature.properties.name
+        const name = escapeHtml(summary?.name || feature.properties.name)
         const isUrban = Boolean(summary?.is_urban_masked)
-        const riskText = isUrban
-          ? 'Zona Perkotaan (Dikecualikan)'
-          : `${summary?.riskCategory || '—'} (${formatPercent(summary?.maxProb, 1)})`
+        const riskText = escapeHtml(
+          isUrban
+            ? 'Zona Perkotaan (Dikecualikan)'
+            : `${summary?.riskCategory || '—'} (${formatPercent(summary?.maxProb, 1)})`
+        )
+        const hsCount = escapeHtml(summary?.hotspotCount ?? 0)
 
         fLayer.bindTooltip(
           `<div style="font-size:12px;line-height:1.4">
             <strong>${name}</strong><br/>
-            Risiko H+${horizon}: <strong>${riskText}</strong><br/>
-            Titik panas 24j: ${summary?.hotspotCount ?? 0}
+            Risiko H+${escapeHtml(horizon)}: <strong>${riskText}</strong><br/>
+            Titik panas 24j: ${hsCount}
           </div>`,
           { sticky: true, direction: 'top', opacity: 0.95 }
         )
@@ -191,7 +196,7 @@ export default function MapView({
     activeThreshold,
     horizon,
     selectedProvinceId,
-    zoomLevel,
+    isZoomedIn,
     onSelectProvince,
   ])
 
@@ -205,7 +210,7 @@ export default function MapView({
       zoneLayerRef.current = null
     }
 
-    if (!zonesGeo || zoomLevel < 7) return
+    if (!zonesGeo || !isZoomedIn) return
 
     const predByZone = new Map()
     for (const p of predictions) {
@@ -234,12 +239,15 @@ export default function MapView({
         const zMeta = zoneMetaById.get(zid) || feature.properties
         const pred = predByZone.get(zid)
         const st = getRiskStyle(pred?.prob_calibrated ?? null, false, activeThreshold)
+        const kecSafe = escapeHtml(zMeta.kecamatan_name)
+        const kabSafe = escapeHtml(zMeta.kabupaten_name || '')
+        const riskSafe = escapeHtml(`${st.label} (${formatPercent(pred?.prob_calibrated, 1)})`)
 
         fLayer.bindTooltip(
           `<div style="font-size:12px;line-height:1.4">
-            <strong>Kec. ${zMeta.kecamatan_name}</strong><br/>
-            ${zMeta.kabupaten_name || ''}<br/>
-            Risiko H+${horizon}: <strong>${st.label} (${formatPercent(pred?.prob_calibrated, 1)})</strong>
+            <strong>Kec. ${kecSafe}</strong><br/>
+            ${kabSafe}<br/>
+            Risiko H+${escapeHtml(horizon)}: <strong>${riskSafe}</strong>
           </div>`,
           { sticky: true, direction: 'top' }
         )
@@ -256,10 +264,10 @@ export default function MapView({
             ? [lat, lon]
             : fLayer.getBounds().getCenter()
 
-        const pctText = pred ? ` · ${formatPercent(pred.prob_calibrated, 0)}` : ''
+        const pctText = pred ? escapeHtml(` · ${formatPercent(pred.prob_calibrated, 0)}`) : ''
         const labelIcon = L.divIcon({
           className: 'zone-map-label',
-          html: `<div class="zone-map-label-pill">${zMeta.kecamatan_name}${pctText}</div>`,
+          html: `<div class="zone-map-label-pill">${kecSafe}${pctText}</div>`,
           iconSize: [0, 0],
         })
 
@@ -274,7 +282,7 @@ export default function MapView({
     polyLayer.addTo(group)
     group.addTo(map)
     zoneLayerRef.current = group
-  }, [zonesGeo, zones, predictions, activeThreshold, horizon, zoomLevel, selectedZone, onSelectZone])
+  }, [zonesGeo, zones, predictions, activeThreshold, horizon, isZoomedIn, selectedZone, onSelectZone])
 
   // 5. Layer Heatmap (leaflet.heat) dengan skala gradien selaras threshold dinamis
   useEffect(() => {
@@ -347,7 +355,7 @@ export default function MapView({
 
     const group = L.layerGroup()
 
-    if (zoomLevel >= 8) {
+    if (isPixelHotspotMode) {
       const features = activeHotspots
         .filter((h) => h.pixel_geojson)
         .map((h) => ({
@@ -365,19 +373,28 @@ export default function MapView({
         },
         onEachFeature: (feat, fLayer) => {
           const h = feat.properties
+          const locSafe = escapeHtml(getHotspotLocation(h))
+          const confSafe = escapeHtml(String(h.confidence || '').toUpperCase())
+          const frpSafe = escapeHtml(h.frp ?? '—')
+          const dtSafe = escapeHtml(h.acq_datetime || '—')
+
           fLayer.bindTooltip(
             `<div style="font-size:11px;line-height:1.4">
               <strong>Piksel Api VIIRS 375m</strong><br/>
-              Lokasi: ${getHotspotLocation(h)}<br/>
-              Confidence: ${String(h.confidence).toUpperCase()}<br/>
-              FRP: ${h.frp ?? '—'} MW<br/>
-              Waktu: ${h.acq_datetime}
+              Lokasi: ${locSafe}<br/>
+              Confidence: ${confSafe}<br/>
+              FRP: ${frpSafe} MW<br/>
+              Waktu: ${dtSafe}
             </div>`
           )
         },
       }).addTo(group)
     } else {
       for (const h of activeHotspots) {
+        const locSafe = escapeHtml(getHotspotLocation(h))
+        const confSafe = escapeHtml(String(h.confidence || '').toUpperCase())
+        const frpSafe = escapeHtml(h.frp ?? '—')
+
         L.circleMarker([Number(h.lat), Number(h.lon)], {
           radius: 4.5,
           fillColor: '#ef4444',
@@ -385,16 +402,14 @@ export default function MapView({
           weight: 1,
           fillOpacity: 0.9,
         })
-          .bindTooltip(
-            `${getHotspotLocation(h)} • VIIRS (${String(h.confidence).toUpperCase()}) • FRP ${h.frp ?? '—'} MW`
-          )
+          .bindTooltip(`${locSafe} • VIIRS (${confSafe}) • FRP ${frpSafe} MW`)
           .addTo(group)
       }
     }
 
     group.addTo(map)
     hotspotLayerRef.current = group
-  }, [showHotspots, activeHotspots, zones, provinceSummaries, zoomLevel])
+  }, [showHotspots, activeHotspots, zones, provinceSummaries, isPixelHotspotMode])
 
   // 7. Navigasi kamera saat pengguna memilih dari SearchBar atau Panel Detail
   useEffect(() => {

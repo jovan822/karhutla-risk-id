@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS public.model_evaluations (
     precision DOUBLE PRECISION NOT NULL,
     recall DOUBLE PRECISION NOT NULL,
     f1_score DOUBLE PRECISION NOT NULL,
+    f1_5_score DOUBLE PRECISION,
     roc_auc DOUBLE PRECISION NOT NULL,
     pr_auc DOUBLE PRECISION NOT NULL,
     brier_score DOUBLE PRECISION NOT NULL,
@@ -92,6 +93,10 @@ CREATE TABLE IF NOT EXISTS public.model_evaluations (
     is_active BOOLEAN NOT NULL DEFAULT FALSE,
     evaluated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Migrasi non-destruktif agar selaras dengan tabel model_evaluations yang sudah berjalan di Supabase
+ALTER TABLE public.model_evaluations
+    ADD COLUMN IF NOT EXISTS f1_5_score DOUBLE PRECISION;
 
 -- Indeks untuk mempercepat query peta frontend
 CREATE INDEX IF NOT EXISTS idx_daily_predictions_horizon ON public.daily_predictions(horizon);
@@ -107,10 +112,21 @@ ALTER TABLE public.active_hotspots ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.active_hotspot_areas ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.model_evaluations ENABLE ROW LEVEL SECURITY;
 
--- Kebijakan Read-Only publik (anon) — weather_history_buffer sengaja dibiarkan tertutup
+-- Kebijakan Read-Only publik (anon) — weather_history_buffer sengaja dibiarkan tertutup (idempotent)
+DROP POLICY IF EXISTS "Public read provinces" ON public.provinces;
 CREATE POLICY "Public read provinces" ON public.provinces FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "Public read monitoring_zones" ON public.monitoring_zones;
 CREATE POLICY "Public read monitoring_zones" ON public.monitoring_zones FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "Public read daily_predictions" ON public.daily_predictions;
 CREATE POLICY "Public read daily_predictions" ON public.daily_predictions FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "Public read active_hotspots" ON public.active_hotspots;
 CREATE POLICY "Public read active_hotspots" ON public.active_hotspots FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "Public read active_hotspot_areas" ON public.active_hotspot_areas;
 CREATE POLICY "Public read active_hotspot_areas" ON public.active_hotspot_areas FOR SELECT USING (true);
+
+DROP POLICY IF EXISTS "Public read model_evaluations" ON public.model_evaluations;
 CREATE POLICY "Public read model_evaluations" ON public.model_evaluations FOR SELECT USING (true);
