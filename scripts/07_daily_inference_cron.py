@@ -1,5 +1,5 @@
 """
-Pipeline Cron Inferensi Harian Karhutla (BMKG Prakiraan Cuaca + NASA FIRMS VIIRS NRT).
+Pipeline Cron Inferensi Harian Karhutla (Open-Meteo Actual Backfill + BMKG Prakiraan + NASA FIRMS NRT).
 
 Asumsi Zona Waktu (Timezone) & Slot Prakiraan BMKG:
 1. Runner GitHub Actions (`ubuntu-latest`) selalu berjalan dalam zona waktu UTC (`timezone.utc`),
@@ -14,18 +14,24 @@ Asumsi Zona Waktu (Timezone) & Slot Prakiraan BMKG:
    zona waktu lokal desa/kecamatan masing-masing dan membuang slot 3-jaman yang sudah lewat
    pada hari berjalan (1 hari utuh = 8 slot 3-jaman; `< 6` slot berarti sebagian slot pagi/siang
    hari tersebut sudah terlewat dari respons API).
-4. Oleh karena itu, proteksi cuaca `H+0` dievaluasi per zona menggunakan tanggal & jam lokal
-   provinsi masing-masing (`local_today`, `local_now`), dengan selalu memuat baseline `H+0`
-   hari berjalan dari Supabase tanpa bergantung semata pada jam WIB (`now_wib.hour >= 14`).
+4. Pemisahan Cuaca Aktual vs Prakiraan (P1):
+   - Untuk histori `H-5 s.d. H-1`, pipeline menyinkronkan akumulasi cuaca aktual 24 jam penuh
+     dari Open-Meteo sesuai zona waktu lokal provinsi (`Asia/Jakarta`, `Asia/Makassar`, `Asia/Jayapura`),
+     sehingga `rain_7d_mm`, `rain_30d_mm`, `api_30d_mm`, dan `dry_streak_days` tidak bias kering
+     akibat terpotongnya slot pagi prakiraan BMKG atau hari cron yang terlewat.
+   - Untuk horizon prakiraan `H+0 s.d. H+2`, pipeline menarik prakiraan BMKG secara konkuren
+     terukur (`ThreadPoolExecutor` + *global rate limiter*) dengan proteksi puncak cuaca `H+0`.
 """
 
 import io
 import json
 import os
 import sys
+import threading
 import time
 import warnings
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -47,7 +53,18 @@ from shapely.ops import unary_union
 from sklearn.exceptions import InconsistentVersionWarning
 from supabase import create_client
 
-from ml_utils import PlattLogitCalibrator, classify_risk, compute_vpd_kpa  # noqa: F401
+from ml_utils import (  # noqa: F401
+    WIB,
+    WIT,
+    WITA,
+    PlattLogitCalibrator,
+    classify_risk,
+    compute_api_30d_window,
+    compute_vpd_kpa,
+    fetch_open_meteo_past_weather,
+    get_province_tz,
+    normalize_fire_rate_to_ref_area,
+)
 from nrt_exclusion_rules import filter_nrt_static_hotspots
 
 load_dotenv(REPO_ROOT / ".env")
@@ -62,29 +79,60 @@ ZONES_GEOJSON = REPO_ROOT / "data" / "processed" / "monitoring_zones.geojson"
 PROVS_GEOJSON = REPO_ROOT / "frontend" / "public" / "data" / "provinces_38.geojson"
 PROFILES_JSON = REPO_ROOT / "data" / "processed" / "zone_spatial_profiles.json"
 
-# Offset tetap zona waktu Indonesia (tanpa DST): WIB=Asia/Jakarta, WITA=Asia/Makassar, WIT=Asia/Jayapura
-WIB = timezone(timedelta(hours=7), name="WIB")
-WITA = timezone(timedelta(hours=8), name="WITA")
-WIT = timezone(timedelta(hours=9), name="WIT")
-
-WITA_PROV_CODES = {"51", "52", "53", "62", "63", "64", "65", "71", "72", "73", "74", "75", "76"}
-WIT_PROV_CODES = {"81", "82", "91", "92", "93", "94", "95", "96"}
-
-BMKG_SLEEP_SEC = 1.1
+BMKG_MAX_WORKERS = max(1, min(8, int(os.environ.get("BMKG_MAX_WORKERS", "4"))))
+BMKG_MIN_INTERVAL_SEC = max(0.2, float(os.environ.get("BMKG_MIN_INTERVAL_SEC", "0.35")))
 HISTORY_WINDOW_DAYS = 30
 # Hari prakiraan BMKG utuh memiliki 8 slot 3-jaman; < 6 slot menandakan slot awal hari sudah terpotong.
 MIN_FULL_DAY_BMKG_SLOTS = 6
-# Selaras dengan BUFFER_METERS = 5000 pada 04_build_ml_dataset.py (dapat dioverride via env bila perlu).
+# Selaras dengan BUFFER_METERS = 5000 pada 04_build_ml_dataset.py.
 ZONE_HOTSPOT_BUFFER_METERS = int(os.environ.get("FIRMS_ZONE_BUFFER_METERS", "5000"))
 
+ENABLE_OPEN_METEO_BACKFILL = os.environ.get("ENABLE_OPEN_METEO_BACKFILL", "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+OPEN_METEO_LOOKBACK_DAYS = max(1, min(14, int(os.environ.get("OPEN_METEO_LOOKBACK_DAYS", "5"))))
 
-def get_province_tz(province_id: str) -> timezone:
-    pid = str(province_id).zfill(2)
-    if pid in WIT_PROV_CODES:
-        return WIT
-    if pid in WITA_PROV_CODES:
-        return WITA
-    return WIB
+
+class BMKGRateLimiter:
+    """Rate limiter lintas thread agar request paralel ke API publik BMKG tetap sopan & bebas 429."""
+
+    def __init__(self, min_interval_sec: float = 0.35):
+        self.min_interval_sec = float(min_interval_sec)
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    def wait_turn(self):
+        with self._lock:
+            now = time.monotonic()
+            if now < self._next_allowed:
+                sleep_for = self._next_allowed - now
+                self._next_allowed += self.min_interval_sec
+            else:
+                sleep_for = 0.0
+                self._next_allowed = now + self.min_interval_sec
+        if sleep_for > 0:
+            time.sleep(sleep_for)
+
+    def trigger_cooldown(self, seconds: float = 25.0):
+        with self._lock:
+            target = time.monotonic() + float(seconds)
+            if target > self._next_allowed:
+                self._next_allowed = target
+
+
+_thread_local = threading.local()
+
+
+def _get_worker_session() -> requests.Session:
+    sess = getattr(_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": "KarhutlaRisk-DailyCron/2.3"})
+        _thread_local.session = sess
+    return sess
 
 
 def load_model_artifact(model_path: Path) -> dict:
@@ -108,6 +156,28 @@ def flatten_cuaca(cuaca_raw) -> list:
         elif isinstance(item, dict):
             slots.append(item)
     return slots
+
+
+def sync_recent_actual_weather(sb, zones: list[dict], now_utc: datetime) -> int:
+    """
+    Menyinkronkan cuaca aktual 24 jam penuh (H-lookback s.d. H-1) dari Open-Meteo ke
+    weather_history_buffer sebelum perhitungan fitur memori kekeringan 30 hari.
+    """
+    if not ENABLE_OPEN_METEO_BACKFILL or not zones:
+        return 0
+
+    actual_rows = fetch_open_meteo_past_weather(
+        zones,
+        now_utc=now_utc,
+        days=OPEN_METEO_LOOKBACK_DAYS,
+        user_agent="KarhutlaRisk-DailyCron-ActualBackfill/2.3",
+    )
+    if not actual_rows:
+        return 0
+
+    for i in range(0, len(actual_rows), 500):
+        sb.table("weather_history_buffer").upsert(actual_rows[i : i + 500]).execute()
+    return len(actual_rows)
 
 
 def fetch_all_history_buffer(sb, cutoff_date: str) -> list[dict]:
@@ -158,8 +228,6 @@ def build_contiguous_30d_history(
 ) -> tuple[list[dict], int]:
     """
     Menyusun deret kalender 30 hari berturut-turut (H-30 s.d. H-1) tanpa tanggal bolong.
-    - Jika ada hari terlewat (cron gagal), suhu & VPD diisi dari hari terdekat (ffill/bfill),
-      sedangkan rain_mm diisi 0.0 mm agar ukuran jendela 7/14/30 hari tetap presisi kalender.
     Mengembalikan: (list_30_hari_terurut, jumlah_hari_terinterpolasi)
     """
     by_date = {}
@@ -202,14 +270,16 @@ def build_contiguous_30d_history(
     return contiguous, missing_days
 
 
-def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
+def fetch_bmkg_forecast(adm4_code: str, limiter: BMKGRateLimiter) -> dict:
     url = f"https://api.bmkg.go.id/publik/prakiraan-cuaca?adm4={adm4_code}"
+    session = _get_worker_session()
+
     for attempt in range(1, 4):
         try:
-            time.sleep(BMKG_SLEEP_SEC)
+            limiter.wait_turn()
             resp = session.get(url, timeout=(6, 12))
             if resp.status_code == 429:
-                time.sleep(25)
+                limiter.trigger_cooldown(25.0)
                 continue
             if resp.status_code != 200:
                 return {}
@@ -252,8 +322,37 @@ def fetch_bmkg_forecast(session: requests.Session, adm4_code: str) -> dict:
                 }
             return daily
         except Exception:
-            time.sleep(3 * attempt)
+            time.sleep(2 * attempt)
     return {}
+
+
+def fetch_all_bmkg_forecasts_concurrent(zones: list[dict]) -> dict[str, dict]:
+    """Menarik prakiraan BMKG seluruh zona secara konkuren terukur (aman kuota publik BMKG)."""
+    limiter = BMKGRateLimiter(min_interval_sec=BMKG_MIN_INTERVAL_SEC)
+    results_by_zone: dict[str, dict] = {}
+    total = len(zones)
+    completed = 0
+
+    with ThreadPoolExecutor(max_workers=BMKG_MAX_WORKERS) as pool:
+        future_to_zid = {
+            pool.submit(fetch_bmkg_forecast, z["adm4_code"], limiter): z["zone_id"]
+            for z in zones
+        }
+        for fut in as_completed(future_to_zid):
+            zid = future_to_zid[fut]
+            completed += 1
+            try:
+                results_by_zone[zid] = fut.result()
+            except Exception:
+                results_by_zone[zid] = {}
+
+            if completed % 35 == 0 or completed == total:
+                print(
+                    f"  Progres BMKG ({BMKG_MAX_WORKERS} worker): {completed}/{total} zona selesai...",
+                    flush=True,
+                )
+
+    return results_by_zone
 
 
 def compute_chained_rolling_features(
@@ -324,11 +423,39 @@ def compute_chained_rolling_features(
             "rain_7d_mm": round(sum(r_slice_7), 2),
             "rain_14d_mm": round(sum(r_slice_14), 2),
             "rain_30d_mm": round(sum(r_slice_30), 2),
+            "api_30d_mm": round(compute_api_30d_window(r_slice_30), 2),
             "vpd_7d_mean": round(float(np.mean(v_slice_7)), 4),
             "temp_7d_mean": round(float(np.mean(t_slice_7)), 2),
             "dry_streak_days": streak,
         })
     return results
+
+
+def upsert_daily_predictions_resilient(sb, pred_upserts: list[dict]):
+    """
+    Menyimpan baris prediksi harian beserta kolom memori gambut baru (`rain_30d_mm`, `vpd_7d_mean`).
+    Apabila database Supabase belum menjalankan migrasi ALTER TABLE untuk kedua kolom opsional
+    tersebut, otomatis melakukan fallback ke skema kolom dasar tanpa memutus layanan.
+    """
+    optional_cols = ("rain_30d_mm", "vpd_7d_mean")
+    try:
+        for i in range(0, len(pred_upserts), 500):
+            sb.table("daily_predictions").upsert(pred_upserts[i : i + 500]).execute()
+    except Exception as exc:
+        err_str = str(exc)
+        if any(col in err_str for col in optional_cols):
+            print(
+                "  [INFO] Kolom rain_30d_mm / vpd_7d_mean belum dimigrasi di Supabase; "
+                "menyimpan dengan skema dasar (jalankan ALTER TABLE di supabase/schema.sql)."
+            )
+            legacy_rows = [
+                {k: v for k, v in row.items() if k not in optional_cols}
+                for row in pred_upserts
+            ]
+            for i in range(0, len(legacy_rows), 500):
+                sb.table("daily_predictions").upsert(legacy_rows[i : i + 500]).execute()
+        else:
+            raise
 
 
 def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
@@ -527,8 +654,20 @@ def main():
         spatial_profiles = json.loads(PROFILES_JSON.read_text(encoding="utf-8"))
 
     zones_resp = sb.table("monitoring_zones").select("*").execute()
-    zones = zones_resp.data
+    zones = zones_resp.data or []
     print(f"Memuat {len(zones)} zona pantauan dari Supabase...")
+
+    # P1: Rekonsiliasi cuaca aktual 24 jam penuh (H-5 s.d. H-1) dari Open-Meteo
+    # agar weather_history_buffer tidak hanya berisi sisa slot prakiraan BMKG.
+    try:
+        synced_actual_cnt = sync_recent_actual_weather(sb, zones, now_utc)
+        if synced_actual_cnt > 0:
+            print(
+                f"Sinkronisasi cuaca aktual Open-Meteo ({OPEN_METEO_LOOKBACK_DAYS} hari terakhir): "
+                f"{synced_actual_cnt:,} baris diperbarui."
+            )
+    except Exception as exc:
+        print(f"[WARN OPEN-METEO] Gagal memperbarui cuaca aktual H-1, memakai buffer yang ada: {exc}")
 
     cutoff_date = (today_wib - timedelta(days=35)).isoformat()
     hist_rows = fetch_all_history_buffer(sb, cutoff_date)
@@ -546,9 +685,7 @@ def main():
             "vpd_kpa": compute_vpd_kpa(t_c, rh_p),
         })
 
-    # Selalu muat baseline H+0 hari berjalan lintas WIB/WITA/WIT (tidak dibatasi jam WIB >= 14),
-    # sehingga tetap aman walau cron GitHub Actions tertunda melewati 00:00 WIB atau saat WITA/WIT
-    # sudah memasuki siang/sore lebih awal daripada WIB.
+    # Selalu muat baseline H+0 hari berjalan lintas WIB/WITA/WIT (tidak dibatasi jam WIB >= 14).
     h0_cutoff = (now_utc.date() - timedelta(days=1)).isoformat()
     h0_resp = (
         sb.table("daily_predictions")
@@ -562,21 +699,21 @@ def main():
         for r in (h0_resp.data or [])
     }
 
-    session = requests.Session()
-    session.headers.update({"User-Agent": "KarhutlaRisk-DailyCron/2.2"})
+    # P1: Tarik prakiraan BMKG secara paralel terukur (ThreadPoolExecutor + Global Rate Limiter)
+    bmkg_by_zone = fetch_all_bmkg_forecasts_concurrent(zones)
 
     feature_rows, meta_rows, today_buffer_updates = [], [], []
     interpolated_zones_cnt = 0
     protected_h0_cnt = 0
 
-    for idx, z in enumerate(zones, start=1):
+    for z in zones:
         zid = z["zone_id"]
         local_tz = get_province_tz(z["province_id"])
         local_now = now_utc.astimezone(local_tz)
         local_today = local_now.date()
         local_is_afternoon = local_now.hour >= 12
 
-        daily_bmkg = fetch_bmkg_forecast(session, z["adm4_code"])
+        daily_bmkg = bmkg_by_zone.get(zid) or {}
         if not daily_bmkg:
             continue
 
@@ -635,14 +772,22 @@ def main():
         chained_feats = compute_chained_rolling_features(past_30d, horizon_items, local_today)
 
         z_prof = spatial_profiles.get(zid, {})
+        area_km2 = float(z["area_km2"])
         hist_dens = float(z_prof.get("hist_fire_density", z["hist_fire_density"]))
         hist_day_rate = float(z_prof.get("hist_fire_day_rate", hist_dens))
         month_rate_map = z_prof.get("month_fire_rate", {})
+        month_rate_norm_map = z_prof.get("month_fire_rate_norm", {})
 
         for (h, target_d, w), roll in zip(horizon_items, chained_feats):
             m = target_d.month
             zm_rate = float(month_rate_map.get(str(m), 0.02))
+            zm_rate_norm = float(
+                month_rate_norm_map.get(
+                    str(m), normalize_fire_rate_to_ref_area(zm_rate, area_km2)
+                )
+            )
 
+            # Kompatibel mundur & maju (mendukung penuh fitur artefak model v1 maupun model v2)
             feat_dict = {
                 "temp_max_c": w["temp_max_c"],
                 "humidity_min_pct": w["humidity_min_pct"],
@@ -652,16 +797,22 @@ def main():
                 "rain_7d_mm": roll["rain_7d_mm"],
                 "rain_14d_mm": roll["rain_14d_mm"],
                 "rain_30d_mm": roll["rain_30d_mm"],
+                "api_30d_mm": roll["api_30d_mm"],
                 "vpd_7d_mean": roll["vpd_7d_mean"],
                 "temp_7d_mean": roll["temp_7d_mean"],
+                "temp_anomaly_7d": round(w["temp_max_c"] - roll["temp_7d_mean"], 2),
+                "vpd_anomaly_7d": round(w["vpd_kpa"] - roll["vpd_7d_mean"], 4),
                 "dry_streak_days": roll["dry_streak_days"],
                 "month_sin": float(np.sin(2.0 * np.pi * m / 12.0)),
                 "month_cos": float(np.cos(2.0 * np.pi * m / 12.0)),
                 "hist_fire_density": hist_dens,
                 "hist_fire_day_rate": hist_day_rate,
                 "zone_month_fire_rate": zm_rate,
+                "zone_month_fire_rate_norm": round(zm_rate_norm, 6),
                 "drought_exposure": round(roll["vpd_7d_mean"] * hist_dens, 6),
-                "area_km2": float(z["area_km2"]),
+                "drought_exposure_norm": round(roll["vpd_7d_mean"] * zm_rate_norm, 6),
+                "area_km2": area_km2,
+                "log_area_km2": round(float(np.log1p(max(area_km2, 1.0))), 4),
             }
             feature_rows.append([feat_dict[col] for col in feature_cols])
             meta_rows.append((zid, target_d.isoformat(), h, feat_dict))
@@ -674,9 +825,6 @@ def main():
                     "temp_max_c": w["temp_max_c"],
                     "humidity_min_pct": w["humidity_min_pct"],
                 })
-
-        if idx % 30 == 0 or idx == len(zones):
-            print(f"  Progres BMKG: {idx}/{len(zones)} zona selesai...", flush=True)
 
     if protected_h0_cnt > 0:
         print(
@@ -707,16 +855,16 @@ def main():
                 "rain_mm": fdict["rain_mm"],
                 "vpd_kpa": fdict["vpd_kpa"],
                 "rain_7d_mm": fdict["rain_7d_mm"],
+                "rain_30d_mm": fdict["rain_30d_mm"],
+                "vpd_7d_mean": fdict["vpd_7d_mean"],
                 "dry_streak_days": int(fdict["dry_streak_days"]),
                 "updated_at": now_wib.isoformat(),
             })
 
-        for i in range(0, len(pred_upserts), 500):
-            sb.table("daily_predictions").upsert(pred_upserts[i : i + 500]).execute()
+        upsert_daily_predictions_resilient(sb, pred_upserts)
 
         # Bersihkan baris prediksi basi per horizon (WIB adalah batas tanggal paling awal di Indonesia:
-        # today_wib <= today_wita <= today_wit), sehingga zona yang gagal fetch hari ini tidak menampilkan
-        # tanggal kemarin sebagai prediksi aktif.
+        # today_wib <= today_wita <= today_wit).
         for h_clean in (0, 1, 2):
             min_valid_date = (today_wib + timedelta(days=h_clean)).isoformat()
             (

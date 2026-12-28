@@ -1,18 +1,29 @@
+import argparse
 import json
+import sys
 from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 
-ZONES_CSV = Path("data/processed/monitoring_zones.csv")
-ZONES_GEOJSON = Path("data/processed/monitoring_zones.geojson")
-PROFILES_JSON = Path("data/processed/zone_spatial_profiles.json")
-FIRMS_PARQUET = Path("data/processed/firms_clean_2013_2025.parquet")
-POWER_DIR = Path("data/raw/nasa_power")
+from ml_utils import (
+    compute_api_30d_series,
+    normalize_fire_rate_to_ref_area,
+)
 
-OUT_DIR = Path("data/processed/dataset")
-NEG_POS_RATIO = 6
+ZONES_CSV = REPO_ROOT / "data" / "processed" / "monitoring_zones.csv"
+ZONES_GEOJSON = REPO_ROOT / "data" / "processed" / "monitoring_zones.geojson"
+PROFILES_JSON = REPO_ROOT / "data" / "processed" / "zone_spatial_profiles.json"
+FIRMS_PARQUET = REPO_ROOT / "data" / "processed" / "firms_clean_2013_2025.parquet"
+POWER_DIR = REPO_ROOT / "data" / "raw" / "nasa_power"
+
+OUT_DIR = REPO_ROOT / "data" / "processed" / "dataset"
 BUFFER_METERS = 5000
 TRAIN_START_YEAR = 2013
 TRAIN_END_YEAR = 2022
@@ -50,9 +61,15 @@ def engineer_weather_features(df: pd.DataFrame) -> pd.DataFrame:
     df["rain_7d_mm"] = df["rain_mm"].rolling(window=7, min_periods=1).sum().astype(np.float32)
     df["rain_14d_mm"] = df["rain_mm"].rolling(window=14, min_periods=1).sum().astype(np.float32)
     df["rain_30d_mm"] = df["rain_mm"].rolling(window=30, min_periods=1).sum().astype(np.float32)
+    df["api_30d_mm"] = compute_api_30d_series(df["rain_mm"].to_numpy(), window=30)
 
     df["vpd_7d_mean"] = df["vpd_kpa"].rolling(window=7, min_periods=1).mean().astype(np.float32)
     df["temp_7d_mean"] = df["temp_max_c"].rolling(window=7, min_periods=1).mean().astype(np.float32)
+
+    # Fitur anomali akut (menghilangkan kolinearitas r=0.93 antara temp_max_c dan temp_7d_mean
+    # yang sebelumnya membuat arah SHAP temp_7d_mean terbalik)
+    df["temp_anomaly_7d"] = (df["temp_max_c"] - df["temp_7d_mean"]).astype(np.float32)
+    df["vpd_anomaly_7d"] = (df["vpd_kpa"] - df["vpd_7d_mean"]).astype(np.float32)
 
     df["dry_streak_days"] = compute_dry_streak(df["rain_mm"], threshold=1.0)
 
@@ -66,7 +83,18 @@ def engineer_weather_features(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def main():
-    print("1/5. Memuat poligon zona pantauan & data hotspot FIRMS...")
+    parser = argparse.ArgumentParser(
+        description="Membangun dataset ML Karhutla v2 (area-normalized spatial prior & distribusi alami hard-negatives)."
+    )
+    parser.add_argument(
+        "--undersample-ratio",
+        type=int,
+        default=0,
+        help="Rasio Neg:Pos pada Train Set (default 0 = distribusi alami tanpa membuang hard negatives near_fire).",
+    )
+    args = parser.parse_args()
+
+    print("1/5. Memuat poligon zona pantauan & data hotspot FIRMS bersih...")
     zones_df = pd.read_csv(ZONES_CSV)
     zones_full_gdf = gpd.read_file(ZONES_GEOJSON)
     zones_gdf = zones_full_gdf[["zone_id", "geometry"]].copy()
@@ -95,7 +123,7 @@ def main():
         f"({int(fire_events['daily_hotspot_count'].sum()):,} titik hotspot)"
     )
 
-    print("2/5. Menghitung profil spasial & musiman lokal (2013-2022) bebas data leakage...")
+    print("2/5. Menghitung profil spasial & musiman terstandar luas (2013-2022) bebas data leakage...")
     train_fire = fire_events[
         fire_events["date"].dt.year.between(TRAIN_START_YEAR, TRAIN_END_YEAR)
     ].copy()
@@ -129,7 +157,6 @@ def main():
 
     zones_df["hist_fire_day_rate"] = hist_fire_day_rate_series
 
-
     days_per_month_10yr = 30.4375 * TRAIN_SPAN_YEARS
     global_prior = float(len(train_fire)) / max(len(zones_df) * 3652.5, 1.0)
     smooth_weight = 10.0
@@ -140,34 +167,36 @@ def main():
 
     for _, zrow in zones_df.iterrows():
         zid = zrow["zone_id"]
+        z_area = float(zrow["area_km2"])
         month_map = {}
+        month_norm_map = {}
         for m in range(1, 13):
             c = float(zm_counts.get((zid, m), 0))
             rate = (c + smooth_weight * global_prior) / (days_per_month_10yr + smooth_weight)
             rate_rounded = round(rate, 6)
+            rate_norm = round(normalize_fire_rate_to_ref_area(rate, z_area), 6)
             month_map[str(m)] = rate_rounded
-            zm_records.append({"zone_id": zid, "month": m, "zone_month_fire_rate": rate_rounded})
+            month_norm_map[str(m)] = rate_norm
+            zm_records.append({
+                "zone_id": zid,
+                "month": m,
+                "zone_month_fire_rate": rate_rounded,
+                "zone_month_fire_rate_norm": rate_norm,
+            })
 
         spatial_profiles[zid] = {
             "hist_fire_density": float(zrow["hist_fire_density"]),
             "hist_fire_day_rate": float(zrow["hist_fire_day_rate"]),
             "month_fire_rate": month_map,
+            "month_fire_rate_norm": month_norm_map,
         }
 
     PROFILES_JSON.parent.mkdir(parents=True, exist_ok=True)
     PROFILES_JSON.write_text(json.dumps(spatial_profiles, indent=2), encoding="utf-8")
     zm_df = pd.DataFrame(zm_records)
-    print(f"     Profil spasial & musiman disimpan ke: {PROFILES_JSON}")
+    print(f"     Profil spasial & musiman terstandar disimpan ke: {PROFILES_JSON}")
 
-    buffer_frames = []
-    for offset in [-2, -1, 0, 1, 2]:
-        tmp = fire_events[["zone_id", "date"]].copy()
-        tmp["date"] = tmp["date"] + pd.Timedelta(days=offset)
-        buffer_frames.append(tmp)
-    near_fire_dates = pd.concat(buffer_frames, ignore_index=True).drop_duplicates()
-    near_fire_dates["near_fire"] = 1
-
-    print("3/5. Menghitung fitur meteorologi & memori kekeringan gambut seluruh zona (2013-2025)...")
+    print("3/5. Menghitung fitur meteorologi, anomali panas & memori kekeringan gambut (2013-2025)...")
     all_frames = []
     for zid in zones_df["zone_id"]:
         pfile = POWER_DIR / f"{zid}.parquet"
@@ -184,8 +213,12 @@ def main():
     full_df = full_df.merge(zones_df[meta_cols], on="zone_id", how="left")
     full_df = full_df.merge(zm_df, on=["zone_id", "month"], how="left")
 
+    full_df["log_area_km2"] = np.log1p(full_df["area_km2"].clip(lower=1.0)).astype(np.float32)
     full_df["drought_exposure"] = (
         full_df["vpd_7d_mean"] * full_df["hist_fire_density"]
+    ).astype(np.float32)
+    full_df["drought_exposure_norm"] = (
+        full_df["vpd_7d_mean"] * full_df["zone_month_fire_rate_norm"]
     ).astype(np.float32)
 
     full_df = full_df.merge(
@@ -196,34 +229,38 @@ def main():
     full_df["fire"] = full_df["fire"].fillna(0).astype(np.int8)
     full_df["daily_hotspot_count"] = full_df["daily_hotspot_count"].fillna(0).astype(np.int32)
 
-    full_df = full_df.merge(near_fire_dates, on=["zone_id", "date"], how="left")
-    full_df["near_fire"] = full_df["near_fire"].fillna(0).astype(np.int8)
-
     dataset_cols = [
         "zone_id", "province_id", "date", "year", "month",
         "temp_max_c", "humidity_min_pct", "wind_speed_max_ms",
         "rain_mm", "vpd_kpa",
-        "rain_7d_mm", "rain_14d_mm", "rain_30d_mm",
-        "vpd_7d_mean", "temp_7d_mean", "dry_streak_days",
-        "month_sin", "month_cos",
-        "area_km2", "hist_fire_density", "hist_fire_day_rate",
-        "zone_month_fire_rate", "drought_exposure",
+        "rain_7d_mm", "rain_14d_mm", "rain_30d_mm", "api_30d_mm",
+        "vpd_7d_mean", "temp_7d_mean", "temp_anomaly_7d", "vpd_anomaly_7d",
+        "dry_streak_days", "month_sin", "month_cos",
+        "area_km2", "log_area_km2",
+        "hist_fire_density", "hist_fire_day_rate",
+        "zone_month_fire_rate", "zone_month_fire_rate_norm",
+        "drought_exposure", "drought_exposure_norm",
         "daily_hotspot_count", "fire",
     ]
 
-    print(f"4/5. Membagi dataset Time-Based Split (Train Neg:Pos = {NEG_POS_RATIO}:1)...")
     train_raw = full_df[full_df["year"] <= TRAIN_END_YEAR]
-    train_pos = train_raw[train_raw["fire"] == 1]
-    train_neg_pool = train_raw[(train_raw["fire"] == 0) & (train_raw["near_fire"] == 0)]
+    if args.undersample_ratio and args.undersample_ratio > 0:
+        print(f"4/5. Membagi dataset Time-Based Split (Opsional Undersampling Neg:Pos = {args.undersample_ratio}:1)...")
+        train_pos = train_raw[train_raw["fire"] == 1]
+        train_neg_pool = train_raw[train_raw["fire"] == 0]
+        n_neg_sample = min(len(train_neg_pool), len(train_pos) * int(args.undersample_ratio))
+        train_neg = train_neg_pool.sample(n=n_neg_sample, random_state=RANDOM_SEED)
+        train_df = (
+            pd.concat([train_pos, train_neg], ignore_index=True)
+            .sort_values(["date", "zone_id"])
+            .reset_index(drop=True)[dataset_cols]
+        )
+    else:
+        print("4/5. Membagi dataset Time-Based Split (Distribusi Alami — mempertahankan hard negatives musim kemarau)...")
+        train_df = train_raw.sort_values(["date", "zone_id"]).reset_index(drop=True)[dataset_cols]
 
-    n_neg_sample = min(len(train_neg_pool), len(train_pos) * NEG_POS_RATIO)
-    train_neg = train_neg_pool.sample(n=n_neg_sample, random_state=RANDOM_SEED)
-    train_df = pd.concat([train_pos, train_neg], ignore_index=True).sample(
-        frac=1.0, random_state=RANDOM_SEED
-    )[dataset_cols]
-
-    val_df = full_df[full_df["year"] == 2023][dataset_cols].reset_index(drop=True)
-    test_df = full_df[full_df["year"].between(2024, 2025)][dataset_cols].reset_index(drop=True)
+    val_df = full_df[full_df["year"] == 2023].sort_values(["date", "zone_id"]).reset_index(drop=True)[dataset_cols]
+    test_df = full_df[full_df["year"].between(2024, 2025)].sort_values(["date", "zone_id"]).reset_index(drop=True)[dataset_cols]
 
     print("5/5. Menyimpan file dataset bersih ke Parquet...")
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -231,7 +268,7 @@ def main():
     val_df.to_parquet(OUT_DIR / "val_2023.parquet", index=False)
     test_df.to_parquet(OUT_DIR / "test_2024_2025.parquet", index=False)
 
-    print("\n=== SELESAI FASE 1 (DATASET FINAL SIAP LATIH) ===")
+    print("\n=== SELESAI PEMBUATAN DATASET ML V2 ===")
     for name, d in [("TRAIN (2013-2022)", train_df), ("VAL   (2023)     ", val_df), ("TEST  (2024-2025)", test_df)]:
         pos_cnt = int(d["fire"].sum())
         hs_cnt = int(d["daily_hotspot_count"].sum())

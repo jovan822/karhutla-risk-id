@@ -1,11 +1,12 @@
 """
 Daftar aturan eksklusi titik panas statis non-karhutla (kawah gunung api aktif,
-kilang migas, pabrik baja/petrokimia, dan smelter nikel) untuk pipeline harian
-NASA FIRMS VIIRS NRT (`07_daily_inference_cron.py`).
+kilang migas, pabrik baja/petrokimia, fasilitas LNG, dan smelter nikel) serta
+detektor otomatis sumber panas persisten lintas musim untuk:
+  - Pipeline pembersihan arsip training (`01_clean_firms.py`)
+  - Seleksi zona pantauan bersih (`02_build_spatial_mask.py`)
+  - Pipeline harian NASA FIRMS VIIRS NRT (`07_daily_inference_cron.py`)
 
 Catatan Desain & Auditabilitas:
-- Dipisahkan dari logika utama cron agar mudah diaudit, ditambah/dikurangi per lokasi,
-  atau dinonaktifkan sewaktu-waktu tanpa menyentuh artefak `models/winner_model.joblib` (v1).
 - Kontrol global melalui environment variable:
     * `FIRMS_EXCLUDE_STATIC_SOURCES` (default: `"1"` / aktif; set `"0"` atau `"false"` untuk membatalkan seluruh filter)
     * `FIRMS_EXCLUDE_VOLCANOES`      (default: `"1"` / aktif)
@@ -21,7 +22,7 @@ import pandas as pd
 
 EARTH_RADIUS_KM = 6371.0088
 
-# Daftar koordinat pusat anomali termal persisten non-vegetasi di Indonesia.
+# Daftar koordinat pusat anomali termal persisten non-vegetasi di Indonesia (26 lokasi terverifikasi).
 # Radius dibuat ketat (3.0 - 4.5 km) tepat pada kawah aktif / kompleks tungku & flare
 # agar tidak memotong kebakaran vegetasi/gambut di luar area fasilitas.
 STATIC_HEAT_EXCLUSION_SITES = [
@@ -35,7 +36,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 98.3920,
         "radius_km": 3.5,
         "enabled": True,
-        "notes": "Kubah lava & awan panas dekat zona Z144 Naman Teran.",
+        "notes": "Kubah lava & awan panas dekat Naman Teran.",
     },
     {
         "site_id": "VOLC_MARAPI",
@@ -68,7 +69,18 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 110.4457,
         "radius_km": 3.5,
         "enabled": True,
-        "notes": "Kubah lava aktif & guguran pijar dekat Z017 Pakem.",
+        "notes": "Kubah lava aktif & guguran pijar dekat Pakem.",
+    },
+    {
+        "site_id": "VOLC_BROMO",
+        "name": "Kawah Gunung Bromo (Tengger)",
+        "category": "volcano",
+        "province": "Jawa Timur",
+        "lat": -7.9425,
+        "lon": 112.9530,
+        "radius_km": 3.0,
+        "enabled": True,
+        "notes": "Kawah aktif kaldera Tengger.",
     },
     {
         "site_id": "VOLC_SEMERU",
@@ -79,7 +91,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 112.9220,
         "radius_km": 4.0,
         "enabled": True,
-        "notes": "Kawah aktif & alur luncuran awan panas dekat Z037 Pronojiwo.",
+        "notes": "Kawah aktif & alur luncuran awan panas dekat Pronojiwo.",
     },
     {
         "site_id": "VOLC_RAUNG",
@@ -90,7 +102,18 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 114.0420,
         "radius_km": 3.5,
         "enabled": True,
-        "notes": "Kaldera aktif dekat Z039 Tlogosari.",
+        "notes": "Kaldera aktif dekat Tlogosari.",
+    },
+    {
+        "site_id": "VOLC_IJEN",
+        "name": "Kawah Gunung Ijen",
+        "category": "volcano",
+        "province": "Jawa Timur",
+        "lat": -8.0580,
+        "lon": 114.2420,
+        "radius_km": 3.0,
+        "enabled": True,
+        "notes": "Anomali termal solfatara/kawah asam.",
     },
     {
         "site_id": "VOLC_LEWOTOBI",
@@ -102,6 +125,28 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "radius_km": 3.5,
         "enabled": True,
         "notes": "Kawah erupsi aktif Flores Timur.",
+    },
+    {
+        "site_id": "VOLC_SIRUNG",
+        "name": "Gunung Sirung (Pulau Pantar, Alor)",
+        "category": "volcano",
+        "province": "Nusa Tenggara Timur",
+        "lat": -8.5080,
+        "lon": 124.1300,
+        "radius_km": 3.0,
+        "enabled": True,
+        "notes": "Kawah fumarol/erupsi aktif di Pantar Tengah.",
+    },
+    {
+        "site_id": "VOLC_SOPUTAN",
+        "name": "Gunung Soputan (Minahasa Tenggara)",
+        "category": "volcano",
+        "province": "Sulawesi Utara",
+        "lat": 1.1120,
+        "lon": 124.7370,
+        "radius_km": 3.0,
+        "enabled": True,
+        "notes": "Kawah aktif dekat Amurang Timur.",
     },
     {
         "site_id": "VOLC_KARANGETANG",
@@ -123,7 +168,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 127.6300,
         "radius_km": 3.5,
         "enabled": True,
-        "notes": "Kawah erupsi persisten dekat Z077 Ibu.",
+        "notes": "Kawah erupsi persisten dekat Kec. Ibu.",
     },
     {
         "site_id": "VOLC_DUKONO",
@@ -136,7 +181,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "enabled": True,
         "notes": "Kawah erupsi menerus Halmahera Utara.",
     },
-    # --- B. KAWASAN INDUSTRI BERAT, KILANG MIGAS & SMELTER NIKEL ---
+    # --- B. KAWASAN INDUSTRI BERAT, KILANG MIGAS, LNG & SMELTER NIKEL ---
     {
         "site_id": "IND_CIWANDAN",
         "name": "Kawasan Industri Petrokimia Ciwandan (Cilegon)",
@@ -146,7 +191,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 105.9620,
         "radius_km": 3.5,
         "enabled": True,
-        "notes": "Flare petrokimia & pabrik pada Z009 Ciwandan.",
+        "notes": "Flare petrokimia & pabrik semen Ciwandan.",
     },
     {
         "site_id": "IND_KRAKATAU_STEEL",
@@ -168,7 +213,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 108.3870,
         "radius_km": 3.0,
         "enabled": True,
-        "notes": "Gas flare kilang minyak pada Z029 Balongan.",
+        "notes": "Gas flare kilang minyak Balongan.",
     },
     {
         "site_id": "IND_RU4_CILACAP",
@@ -179,7 +224,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 109.0000,
         "radius_km": 3.0,
         "enabled": True,
-        "notes": "Gas flare kilang minyak pada Z033 Cilacap Tengah.",
+        "notes": "Gas flare kilang minyak Cilacap Tengah.",
     },
     {
         "site_id": "IND_BANYU_URIP",
@@ -190,7 +235,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 111.7870,
         "radius_km": 3.0,
         "enabled": True,
-        "notes": "Flare lapangan migas dekat Z040 Ngasem, Bojonegoro.",
+        "notes": "Flare lapangan migas dekat Ngasem, Bojonegoro.",
     },
     {
         "site_id": "IND_RU2_DUMAI",
@@ -204,6 +249,17 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "notes": "Flare kilang pesisir Dumai Timur (terpisah dari gambut Sungai Sembilan).",
     },
     {
+        "site_id": "IND_BONTANG_LNG",
+        "name": "Kompleks Badak LNG & Pupuk Kaltim (Bontang)",
+        "category": "industrial",
+        "province": "Kalimantan Timur",
+        "lat": 0.1060,
+        "lon": 117.4820,
+        "radius_km": 3.5,
+        "enabled": True,
+        "notes": "Flare kilang LNG & petrokimia Bontang.",
+    },
+    {
         "site_id": "IND_IMIP_MOROWALI",
         "name": "Kawasan Smelter Nikel IMIP Bahodopi",
         "category": "industrial",
@@ -212,7 +268,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 122.1550,
         "radius_km": 4.5,
         "enabled": True,
-        "notes": "Tungku RKEF & PLTU smelter pada Z124 Bahodopi.",
+        "notes": "Tungku RKEF & PLTU smelter Bahodopi.",
     },
     {
         "site_id": "IND_VDNI_MOROSI",
@@ -223,7 +279,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 122.4270,
         "radius_km": 3.5,
         "enabled": True,
-        "notes": "Tungku smelter nikel VDNI/OSS dekat Z127 Bondoala.",
+        "notes": "Tungku smelter nikel VDNI/OSS dekat Bondoala.",
     },
     {
         "site_id": "IND_IWIP_WEDA",
@@ -234,7 +290,7 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 127.9470,
         "radius_km": 4.5,
         "enabled": True,
-        "notes": "Tungku smelter nikel pada Z079 Weda Tengah.",
+        "notes": "Tungku smelter nikel Weda Tengah.",
     },
     {
         "site_id": "IND_HARITA_OBI",
@@ -245,7 +301,18 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "lon": 127.3970,
         "radius_km": 3.5,
         "enabled": True,
-        "notes": "Fasilitas smelter nikel pada Z078 Obi.",
+        "notes": "Fasilitas smelter nikel Pulau Obi.",
+    },
+    {
+        "site_id": "IND_TANGGUH_LNG",
+        "name": "Kilang Tangguh LNG (Teluk Bintuni)",
+        "category": "industrial",
+        "province": "Papua Barat",
+        "lat": -2.4430,
+        "lon": 133.1330,
+        "radius_km": 3.0,
+        "enabled": True,
+        "notes": "Flare fasilitas LNG Teluk Bintuni.",
     },
 ]
 
@@ -290,13 +357,25 @@ def _haversine_km(lat1_deg: np.ndarray, lon1_deg: np.ndarray, lat2_deg: float, l
     return 2.0 * EARTH_RADIUS_KM * np.arcsin(np.clip(np.sqrt(a), 0.0, 1.0))
 
 
+def is_near_static_exclusion_site(lat: float, lon: float, extra_margin_km: float = 2.0) -> str | None:
+    """
+    Mengecek apakah titik representatif kecamatan berada terlalu dekat dengan pusat kawah gunung api
+    atau kawasan industri berat (digunakan saat menyeleksi kecamatan kecil di 02_build_spatial_mask.py).
+    Mengembalikan `site_id` jika berada di dalam `radius_km + extra_margin_km`, selain itu `None`.
+    """
+    lat_arr = np.array([float(lat)], dtype=float)
+    lon_arr = np.array([float(lon)], dtype=float)
+    for site in get_active_exclusion_sites():
+        d_km = float(_haversine_km(lat_arr, lon_arr, float(site["lat"]), float(site["lon"]))[0])
+        if d_km <= float(site["radius_km"]) + float(extra_margin_km):
+            return str(site["site_id"])
+    return None
+
+
 def filter_nrt_static_hotspots(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
     """
-    Memfilter titik panas FIRMS NRT yang jatuh di dalam radius sumber panas statis non-karhutla
-    (atau bertipe non-vegetasi bila kolom `type` tersedia).
-
-    Mengembalikan:
-        (clean_df, audit_info)
+    Memfilter titik panas FIRMS (NRT maupun arsip historis) yang jatuh di dalam radius sumber panas
+    statis non-karhutla atau bertipe non-vegetasi bila kolom `type` tersedia.
     """
     audit = {
         "filter_enabled": _env_flag("FIRMS_EXCLUDE_STATIC_SOURCES", default=True),
@@ -358,3 +437,77 @@ def filter_nrt_static_hotspots(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
     audit["remaining_count"] = int(len(working))
     return working.reset_index(drop=True), audit
+
+
+def detect_persistent_static_heat_cells(
+    df: pd.DataFrame,
+    date_col: str = "acq_date",
+    grid_deg: float = 0.02,
+    min_calendar_months: int = 10,
+    min_avg_months_per_active_year: float = 8.0,
+    min_avg_days_per_active_year: float = 35.0,
+) -> tuple[pd.Series, pd.DataFrame]:
+    """
+    Mendeteksi otomatis sel grid kecil (~2.2 km x 2.2 km pada grid_deg=0.02) yang memancarkan
+    anomali termal terus-menerus sepanjang tahun (musim hujan & musim kemarau) pada arsip
+    multi-tahun FIRMS — ciri khas cerobong flare migas, tungku smelter/semen/PLTU, dan fumarol/lava
+    yang belum tercatat pada katalog statis.
+
+    Kebakaran hutan/gambut sejati bersifat musiman & episodik (bahan bakar habis setelah terbakar),
+    sehingga tidak pernah menyala di sel 2.2 km yang sama pada >= 10 bulan kalender berbeda dengan
+    rata-rata >= 8 bulan aktif & >= 35 hari unik setiap tahunnya.
+
+    Mengembalikan:
+        (is_static_row_mask: pd.Series[bool], detected_cells_report: pd.DataFrame)
+    """
+    if df.empty or date_col not in df.columns:
+        return pd.Series(False, index=df.index), pd.DataFrame()
+
+    dates = pd.to_datetime(df[date_col], errors="coerce")
+    lat_bin = (np.floor(df["latitude"].to_numpy(dtype=float) / grid_deg) * grid_deg).round(4)
+    lon_bin = (np.floor(df["longitude"].to_numpy(dtype=float) / grid_deg) * grid_deg).round(4)
+
+    helper = pd.DataFrame({
+        "lat_bin": lat_bin,
+        "lon_bin": lon_bin,
+        "acq_day": dates.dt.normalize(),
+        "year": dates.dt.year,
+        "month": dates.dt.month,
+        "ym": dates.dt.year * 100 + dates.dt.month,
+    })
+
+    grouped = (
+        helper.groupby(["lat_bin", "lon_bin"], as_index=False)
+        .agg(
+            total_hotspots=("acq_day", "size"),
+            unique_days=("acq_day", "nunique"),
+            active_years=("year", "nunique"),
+            unique_year_months=("ym", "nunique"),
+            calendar_months_covered=("month", "nunique"),
+        )
+    )
+    grouped["avg_months_per_active_year"] = (
+        grouped["unique_year_months"] / grouped["active_years"].clip(lower=1)
+    ).round(2)
+    grouped["avg_days_per_active_year"] = (
+        grouped["unique_days"] / grouped["active_years"].clip(lower=1)
+    ).round(2)
+
+    persistent = grouped[
+        (grouped["calendar_months_covered"] >= int(min_calendar_months))
+        & (grouped["avg_months_per_active_year"] >= float(min_avg_months_per_active_year))
+        & (grouped["avg_days_per_active_year"] >= float(min_avg_days_per_active_year))
+        & (grouped["unique_days"] >= 60)
+    ].copy()
+
+    if persistent.empty:
+        return pd.Series(False, index=df.index), persistent
+
+    persistent["lat_center"] = (persistent["lat_bin"] + grid_deg / 2.0).round(4)
+    persistent["lon_center"] = (persistent["lon_bin"] + grid_deg / 2.0).round(4)
+    persistent = persistent.sort_values("unique_days", ascending=False).reset_index(drop=True)
+
+    static_keys = set(zip(persistent["lat_bin"], persistent["lon_bin"]))
+    row_keys = list(zip(lat_bin, lon_bin))
+    row_mask = pd.Series([k in static_keys for k in row_keys], index=df.index, dtype=bool)
+    return row_mask, persistent

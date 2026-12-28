@@ -260,13 +260,21 @@ export default function DetailPanel({
                 icon={Gauge}
                 label="VPD (Kekeringan)"
                 value={`${Number(currentPred.vpd_kpa).toFixed(2)} kPa`}
-                sub="Vapor Pressure Deficit"
+                sub={
+                  currentPred.vpd_7d_mean !== null && currentPred.vpd_7d_mean !== undefined
+                    ? `Rata-rata 7h: ${Number(currentPred.vpd_7d_mean).toFixed(2)} kPa`
+                    : 'Vapor Pressure Deficit'
+                }
               />
               <MetricCard
                 icon={CloudRain}
-                label="Hujan Harian / 7 Hari"
+                label="Curah Hujan & Gambut"
                 value={`${Number(currentPred.rain_mm).toFixed(1)} mm`}
-                sub={`7 hari: ${Number(currentPred.rain_7d_mm).toFixed(1)} mm`}
+                sub={
+                  currentPred.rain_30d_mm !== null && currentPred.rain_30d_mm !== undefined
+                    ? `7h: ${Number(currentPred.rain_7d_mm).toFixed(0)} mm • 30h: ${Number(currentPred.rain_30d_mm).toFixed(0)} mm`
+                    : `7 hari: ${Number(currentPred.rain_7d_mm).toFixed(1)} mm`
+                }
               />
               <MetricCard
                 icon={Sun}

@@ -14,6 +14,14 @@ function computeF15(precision, recall) {
   return denom > 0 ? ((1 + beta2) * p * r) / denom : 0
 }
 
+function getFeatureCount(modelRow, fallback) {
+  if (modelRow?.feature_importance_json && typeof modelRow.feature_importance_json === 'object') {
+    const len = Object.keys(modelRow.feature_importance_json).length
+    if (len > 0) return len
+  }
+  return fallback
+}
+
 export default function ModelEvalModal({ open, onClose, evaluations }) {
   const activeWinner = useMemo(
     () => evaluations.find((m) => m.is_active) || evaluations[0] || null,
@@ -27,10 +35,24 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
     }
   }, [activeWinner, evaluations, selectedId])
 
+  useEffect(() => {
+    if (!open) return undefined
+    const handleKeyDown = (event) => {
+      if (event.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [open, onClose])
+
   if (!open) return null
 
   const inspected =
     evaluations.find((m) => m.id === selectedId) || activeWinner || null
+
+  const planASample = evaluations.find((m) => String(m.scenario || '').startsWith('Plan A'))
+  const planBSample = evaluations.find((m) => !String(m.scenario || '').startsWith('Plan A'))
+  const planACount = getFeatureCount(planASample, 13)
+  const planBCount = getFeatureCount(planBSample, 18)
 
   const cm = inspected?.confusion_matrix_json || { tn: 0, fp: 0, fn: 0, tp: 0 }
   const winnerCm = activeWinner?.confusion_matrix_json || cm
@@ -55,8 +77,17 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
     : 0
 
   return (
-    <div className="fixed inset-0 z-[2000] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
-      <div className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="model-eval-modal-title"
+      onClick={onClose}
+      className="fixed inset-0 z-[2000] flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl"
+      >
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
           <div className="flex items-center gap-3">
@@ -64,20 +95,21 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
               <BarChart3 className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-lg font-bold text-white">
+              <h2 id="model-eval-modal-title" className="text-lg font-bold text-white">
                 Evaluasi Model Machine Learning (Blind Test Set 2024–2025)
               </h2>
               <p className="text-xs text-slate-400">
                 {totalTestSamples > 0
-                  ? `${totalTestSamples.toLocaleString('id-ID')} sampel uji imbalanced alami (${posTestPct.toFixed(2)}% hari api vegetasi FIRMS type=0)`
-                  : 'Sampel uji imbalanced alami (FIRMS vegetasi type=0)'}{' '}
-                • Kalibrasi Platt Sigmoid / Isotonic (OOF Brier Val 2023) • Seleksi PR-AUC &amp; Threshold F1.5
+                  ? `${totalTestSamples.toLocaleString('id-ID')} sampel uji imbalanced alami (${posTestPct.toFixed(2)}% hari api vegetasi FIRMS)`
+                  : 'Sampel uji imbalanced alami (FIRMS vegetasi)'}{' '}
+                • Kalibrasi Probabilitas OOF Brier • Seleksi PR-AUC &amp; Threshold F1.5
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
+            aria-label="Tutup dialog evaluasi model"
             className="rounded-lg p-2 text-slate-400 hover:bg-slate-800 hover:text-white"
           >
             <X className="h-5 w-5" />
@@ -128,7 +160,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
           <div>
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-slate-200">
-                Ablation Study: Plan A (13 Fitur Cuaca &amp; Gambut) vs Plan B (18 Fitur + Spasial &amp; Musiman Lokal)
+                Ablation Study: Plan A ({planACount} Fitur Cuaca &amp; Gambut) vs Plan B ({planBCount} Fitur + Spasial &amp; Musiman Lokal)
               </h3>
               <span className="text-xs text-slate-400">Klik baris untuk inspeksi detail</span>
             </div>
@@ -153,6 +185,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                   {evaluations.map((m) => {
                     const isPicked = inspected && inspected.id === m.id
                     const isPlanA = String(m.scenario || '').startsWith('Plan A')
+                    const rowFeatCnt = getFeatureCount(m, isPlanA ? planACount : planBCount)
                     const f15 = Number(m.f1_5_score ?? computeF15(m.precision, m.recall))
                     return (
                       <tr
@@ -163,7 +196,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                         }`}
                       >
                         <td className="px-3 py-2.5 font-medium text-slate-300">
-                          {isPlanA ? 'Plan A (13 Fitur)' : 'Plan B (18 Fitur)'}
+                          {isPlanA ? `Plan A (${rowFeatCnt} Fitur)` : `Plan B (${rowFeatCnt} Fitur)`}
                         </td>
                         <td className="px-3 py-2.5 font-semibold text-white">{m.model_name}</td>
                         <td
@@ -273,7 +306,7 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <h4 className="text-sm font-semibold text-slate-100">
-                      Kontribusi Fitur (Feature Importance)
+                      Kontribusi Fitur (Relative Importance %)
                     </h4>
                     <p className="mt-0.5 text-xs text-slate-400">
                       Bobot fitur meteorologi &amp; kekeringan gambut:{' '}
