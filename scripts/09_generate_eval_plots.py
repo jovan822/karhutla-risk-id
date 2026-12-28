@@ -4,6 +4,7 @@ import warnings
 from pathlib import Path
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -24,11 +25,37 @@ from sklearn.metrics import (
 )
 from sklearn.model_selection import train_test_split
 
-from ml_utils import PlattLogitCalibrator
+from ml_utils import PlattLogitCalibrator, normalize_fire_rate_to_ref_area
 
-DATA_DIR = Path("data/processed/dataset")
-MODELS_DIR = Path("models")
-OUT_PLOTS_DIR = Path("models/eval_plots")
+DATA_DIR = REPO_ROOT / "data" / "processed" / "dataset"
+MODELS_DIR = REPO_ROOT / "models"
+OUT_PLOTS_DIR = REPO_ROOT / "models" / "eval_plots"
+
+
+def _ensure_feature_columns(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    if "temp_anomaly_7d" not in out.columns and {"temp_max_c", "temp_7d_mean"}.issubset(out.columns):
+        out["temp_anomaly_7d"] = (out["temp_max_c"] - out["temp_7d_mean"]).astype(np.float32)
+    if "vpd_anomaly_7d" not in out.columns and {"vpd_kpa", "vpd_7d_mean"}.issubset(out.columns):
+        out["vpd_anomaly_7d"] = (out["vpd_kpa"] - out["vpd_7d_mean"]).astype(np.float32)
+    if "log_area_km2" not in out.columns and "area_km2" in out.columns:
+        out["log_area_km2"] = np.log1p(out["area_km2"].clip(lower=1.0)).astype(np.float32)
+    if (
+        "zone_month_fire_rate_norm" not in out.columns
+        and {"zone_month_fire_rate", "area_km2"}.issubset(out.columns)
+    ):
+        out["zone_month_fire_rate_norm"] = normalize_fire_rate_to_ref_area(
+            out["zone_month_fire_rate"].to_numpy(),
+            out["area_km2"].to_numpy(),
+        ).astype(np.float32)
+    if (
+        "drought_exposure_norm" not in out.columns
+        and {"vpd_7d_mean", "zone_month_fire_rate_norm"}.issubset(out.columns)
+    ):
+        out["drought_exposure_norm"] = (
+            out["vpd_7d_mean"] * out["zone_month_fire_rate_norm"]
+        ).astype(np.float32)
+    return out
 
 
 def plot_confusion_matrices(y_val, val_preds, y_test, test_preds, threshold: float):
@@ -227,7 +254,9 @@ def plot_permutation_importance(base_model, val_df: pd.DataFrame, features: list
     )
 
     csv_path = OUT_PLOTS_DIR / "4_permutation_importance_pr_auc.csv"
-    imp_df.sort_values("drop_pr_auc", ascending=False).to_csv(csv_path, index=False)
+    imp_df.sort_values("drop_pr_auc", ascending=False).to_csv(
+        csv_path, sep=",", float_format="%.6f", index=False
+    )
 
     plt.figure(figsize=(10.5, 7))
     colors = ["#c0392b" if v > 0 else "#7f8c8d" for v in imp_df["drop_pr_auc"]]
@@ -324,7 +353,7 @@ def plot_shap_summary(base_model, val_df: pd.DataFrame, features: list, max_samp
         .reset_index(drop=True)
     )
     csv_path = OUT_PLOTS_DIR / "5_shap_mean_abs.csv"
-    shap_df.to_csv(csv_path, index=False)
+    shap_df.to_csv(csv_path, sep=",", float_format="%.6f", index=False)
 
     plt.close("all")
     shap.summary_plot(
@@ -472,7 +501,7 @@ def main():
     OUT_PLOTS_DIR.mkdir(parents=True, exist_ok=True)
     print("Memuat artefak winner_model.joblib dan dataset Parquet...")
     artifact = joblib.load(MODELS_DIR / "winner_model.joblib")
-    val_df = pd.read_parquet(DATA_DIR / "val_2023.parquet")
+    val_df = _ensure_feature_columns(pd.read_parquet(DATA_DIR / "val_2023.parquet"))
 
     features = artifact["features"]
     base_model = artifact["base_model"]
@@ -482,8 +511,8 @@ def main():
         print(f"\n=== SELESAI! Plot SHAP siap di: {OUT_PLOTS_DIR} ===")
         return
 
-    train_df = pd.read_parquet(DATA_DIR / "train_2013_2022.parquet")
-    test_df = pd.read_parquet(DATA_DIR / "test_2024_2025.parquet")
+    train_df = _ensure_feature_columns(pd.read_parquet(DATA_DIR / "train_2013_2022.parquet"))
+    test_df = _ensure_feature_columns(pd.read_parquet(DATA_DIR / "test_2024_2025.parquet"))
 
     scenario = artifact.get("scenario", "Plan B")
     threshold = float(artifact["threshold"])

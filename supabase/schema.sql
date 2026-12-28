@@ -33,7 +33,7 @@ CREATE TABLE IF NOT EXISTS public.weather_history_buffer (
     PRIMARY KEY (zone_id, obs_date)
 );
 
--- 4. Tabel Prediksi Harian H+0 s.d. H+2 (~438 baris aktif)
+-- 4. Tabel Prediksi Harian H+0 s.d. H+2 (~444 baris aktif)
 CREATE TABLE IF NOT EXISTS public.daily_predictions (
     zone_id TEXT NOT NULL REFERENCES public.monitoring_zones(zone_id) ON DELETE CASCADE,
     forecast_date DATE NOT NULL,
@@ -46,10 +46,17 @@ CREATE TABLE IF NOT EXISTS public.daily_predictions (
     rain_mm DOUBLE PRECISION NOT NULL,
     vpd_kpa DOUBLE PRECISION NOT NULL,
     rain_7d_mm DOUBLE PRECISION NOT NULL,
+    rain_30d_mm DOUBLE PRECISION,
+    vpd_7d_mean DOUBLE PRECISION,
     dry_streak_days INTEGER NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (zone_id, horizon)
 );
+
+-- Migrasi non-destruktif fitur memori gambut 30 hari & rata-rata VPD 7 hari pada daily_predictions
+ALTER TABLE public.daily_predictions
+    ADD COLUMN IF NOT EXISTS rain_30d_mm DOUBLE PRECISION,
+    ADD COLUMN IF NOT EXISTS vpd_7d_mean DOUBLE PRECISION;
 
 -- 5. Tabel Titik Panas Aktif 24 Jam NASA FIRMS (Kotak piksel 375m x 375m)
 CREATE TABLE IF NOT EXISTS public.active_hotspots (

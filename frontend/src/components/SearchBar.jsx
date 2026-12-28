@@ -100,7 +100,7 @@ export default function SearchBar({
             setQuery(e.target.value)
             setOpen(true)
           }}
-          placeholder="Cari 38 provinsi atau 146 kecamatan..."
+          placeholder={`Cari 38 provinsi atau ${zones.length || 148} kecamatan...`}
           className="w-full bg-transparent text-sm text-slate-100 placeholder-slate-400 outline-none"
         />
         {query && (

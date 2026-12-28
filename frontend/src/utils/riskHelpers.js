@@ -205,10 +205,13 @@ export function computeHotspotUnionArea(hotspots, halfDeg = 0.00169) {
 
 export const SPATIAL_PLAN_B_FEATURES = new Set([
   'area_km2',
+  'log_area_km2',
   'hist_fire_density',
   'hist_fire_day_rate',
   'zone_month_fire_rate',
+  'zone_month_fire_rate_norm',
   'drought_exposure',
+  'drought_exposure_norm',
 ])
 
 export const FEATURE_LABELS = {
@@ -220,16 +223,22 @@ export const FEATURE_LABELS = {
   rain_7d_mm: 'Akumulasi Hujan 7 Hari (mm)',
   rain_14d_mm: 'Akumulasi Hujan 14 Hari (mm)',
   rain_30d_mm: 'Akumulasi Hujan 30 Hari / Gambut (mm)',
+  api_30d_mm: 'Indeks Peluruhan Hujan Gambut 30 Hari / API (mm)',
   vpd_7d_mean: 'Rata-rata VPD 7 Hari (kPa)',
   temp_7d_mean: 'Rata-rata Suhu Maks 7 Hari (°C)',
+  temp_anomaly_7d: 'Anomali Lonjakan Suhu 7 Hari (°C)',
+  vpd_anomaly_7d: 'Anomali Lonjakan VPD 7 Hari (kPa)',
   dry_streak_days: 'Rentetan Hari Kering (hari)',
   month_sin: 'Siklus Musim (Sinus)',
   month_cos: 'Siklus Musim (Kosinus)',
   area_km2: 'Luas Wilayah Kecamatan (km²)',
+  log_area_km2: 'Skala Log Luas Kecamatan (ln km²)',
   hist_fire_density: 'Densitas Hotspot Historis (13–22)',
   hist_fire_day_rate: 'Frekuensi Hari Kebakaran Historis',
   zone_month_fire_rate: 'Kerawanan Musiman Zona (Bulanan)',
+  zone_month_fire_rate_norm: 'Kerawanan Musiman Zona Terstandar (per 500 km²)',
   drought_exposure: 'Indeks Paparan Kekeringan (VPD × Densitas)',
+  drought_exposure_norm: 'Indeks Paparan Kekeringan Terstandar (VPD × Musiman)',
 }
 
 /**

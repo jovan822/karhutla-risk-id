@@ -1,97 +1,141 @@
+import argparse
+from difflib import SequenceMatcher
 import json
-import re
+import sys
 import time
 from pathlib import Path
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
 import geopandas as gpd
 import numpy as np
 import pandas as pd
 import requests
 
-FIRMS_PARQUET = Path("data/processed/firms_clean_2013_2025.parquet")
-GADM_GPKG = Path("data/raw/geo/gadm41_IDN.gpkg")
-WILAYAH_CSV = Path("data/raw/geo/kode_wilayah_kemendagri.csv")
+from ml_utils import map_38_provinces, norm_text
+from nrt_exclusion_rules import is_near_static_exclusion_site
 
-CHECKPOINT_JSON = Path("data/processed/zones_checkpoint.json")
-OUT_ZONES_CSV = Path("data/processed/monitoring_zones.csv")
-OUT_PROVS_CSV = Path("data/processed/provinces_38.csv")
-OUT_GEOJSON = Path("data/processed/monitoring_zones.geojson")
+FIRMS_PARQUET = REPO_ROOT / "data" / "processed" / "firms_clean_2013_2025.parquet"
+GADM_GPKG = REPO_ROOT / "data" / "raw" / "geo" / "gadm41_IDN.gpkg"
+WILAYAH_CSV = REPO_ROOT / "data" / "raw" / "geo" / "kode_wilayah_kemendagri.csv"
+
+CHECKPOINT_JSON = REPO_ROOT / "data" / "processed" / "zones_checkpoint.json"
+OUT_ZONES_CSV = REPO_ROOT / "data" / "processed" / "monitoring_zones.csv"
+OUT_PROVS_CSV = REPO_ROOT / "data" / "processed" / "provinces_38.csv"
+OUT_GEOJSON = REPO_ROOT / "data" / "processed" / "monitoring_zones.geojson"
 
 ZONES_PER_PROVINCE = 4
 MIN_DIST_DEG = 0.32
-MAX_API_CHECKS_PER_PROV = 12
-BMKG_SLEEP_SEC = 1.1
-
-PAPUA_SELATAN_KABS = {"merauke", "bovendigoel", "mappi", "asmat"}
-PAPUA_TENGAH_KABS = {
-    "nabire", "puncakjaya", "paniai", "mimika", "puncak", "dogiyai", "intanjaya", "deiyai"
-}
-PAPUA_PEGUNUNGAN_KABS = {
-    "jayawijaya", "pegununganbintang", "yahukimo", "tolikara",
-    "mamberamotengah", "yalimo", "lannyjaya", "nduga"
-}
-PAPUA_BARAT_DAYA_KABS = {
-    "sorong", "sorongselatan", "rajaampat", "tambrauw", "maybrat", "kotasorong"
-}
-
-PROV_NAME_FIX = {
-    "jakartaraya": "DKI Jakarta",
-    "yogyakarta": "DI Yogyakarta",
-    "bangkabelitung": "Kepulauan Bangka Belitung",
-}
-
-
-def norm_text(s: str) -> str:
-    if not isinstance(s, str):
-        return ""
-    s = s.lower().strip()
-    s = re.sub(r"^(kabupaten|kab\.?|kota|kecamatan|kec\.?|distrik)\s+", "", s)
-    s = re.sub(r"[^a-z0-9]", "", s)
-    return s
-
-
-def map_38_provinces(row) -> str:
-    p_raw = str(row["NAME_1"]).strip()
-    p_norm = norm_text(p_raw)
-    k_norm = norm_text(str(row["NAME_2"]))
-
-    if p_norm in PROV_NAME_FIX:
-        return PROV_NAME_FIX[p_norm]
-
-    if p_norm == "papua":
-        if k_norm in PAPUA_SELATAN_KABS:
-            return "Papua Selatan"
-        if k_norm in PAPUA_TENGAH_KABS:
-            return "Papua Tengah"
-        if k_norm in PAPUA_PEGUNUNGAN_KABS:
-            return "Papua Pegunungan"
-        return "Papua"
-
-    if p_norm == "papuabarat":
-        if k_norm in PAPUA_BARAT_DAYA_KABS:
-            return "Papua Barat Daya"
-        return "Papua Barat"
-
-    return p_raw
+# Ditingkatkan dari 12 -> 36 agar provinsi kepulauan/pemekaran seperti Papua Barat Daya mencapai kuota penuh 4 zona
+MAX_API_CHECKS_PER_PROV = 36
+BMKG_SLEEP_SEC = 0.85
 
 
 def is_urban_district(row) -> bool:
+    """
+    Mendeteksi wilayah perkotaan/kotamadya pada poligon GADM 4.1.
+    Mencakup variasi tag GADM ('Kota', 'Kotamadya', 'City', 'Municipality') kecuali kecamatan
+    pinggiran berluas sangat besar (>= 250 km^2, mis. gambut Sungai Sembilan di Dumai).
+    """
     t2 = str(row.get("TYPE_2", "")).lower()
     et2 = str(row.get("ENGTYPE_2", "")).lower()
-    n2 = str(row.get("NAME_2", "")).lower()
+    n2 = str(row.get("NAME_2", "")).lower().strip()
     prov = str(row.get("province_name", "")).lower()
+    area_km2 = float(row.get("area_km2", 0.0) or 0.0)
 
-    if "kota" in t2 or "city" in et2 or n2.startswith("kota "):
-        return True
     if "jakarta" in prov:
         return True
+
+    is_city_tag = (
+        "kota" in t2
+        or "city" in et2
+        or "municipality" in et2
+        or n2.startswith("kota ")
+        or n2.startswith("kotamadya ")
+    )
+    if is_city_tag and area_km2 < 250.0:
+        return True
     return False
+
+
+def is_kemendagri_urban_kota(k_kode: str, area_km2: float) -> bool:
+    """
+    Di sistem kode Kemendagri, kode kabupaten/kota `XX.71` s.d. `XX.79` adalah daerah otonom Kota.
+    Kecamatan di dalam Kota dikecualikan kecuali kecamatan lahan luas >= 250 km^2 (gambut/hutan pinggiran).
+    """
+    parts = str(k_kode).split(".")
+    if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) >= 71:
+        return float(area_km2) < 250.0
+    return False
+
+
+def resolve_kabupaten_code(
+    p_kode: str,
+    raw_kab_name: str,
+    kab_lookup: dict[tuple[str, str], str],
+    kabs_by_prov: dict[str, list[tuple[str, str]]],
+) -> str | None:
+    k_norm = norm_text(raw_kab_name)
+    if not k_norm:
+        return None
+    direct = kab_lookup.get((p_kode, k_norm))
+    if direct:
+        return direct
+
+    best_code, best_ratio = None, 0.0
+    for cand_norm, cand_code in kabs_by_prov.get(p_kode, []):
+        ratio = SequenceMatcher(None, k_norm, cand_norm).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_code = cand_code
+    return best_code if best_ratio >= 0.80 else None
+
+
+def resolve_kecamatan_code(
+    p_kode: str,
+    k_kode: str,
+    raw_kec_name: str,
+    kec_lookup: dict[tuple[str, str], str],
+    kecs_by_kab: dict[str, list[tuple[str, str]]],
+    kecs_by_prov: dict[str, list[tuple[str, str]]],
+) -> str | None:
+    """
+    Mencocokkan nama kecamatan GADM ke kode adm3 Kemendagri:
+      1) Exact normalized match di kabupaten yang sama
+      2) Fuzzy match (>= 0.82) di kabupaten yang sama
+      3) Exact normalized match lintas kabupaten dalam provinsi yang sama (mengatasi pemekaran kabupaten baru di Papua)
+    """
+    c_norm = norm_text(raw_kec_name)
+    if not c_norm:
+        return None
+
+    direct = kec_lookup.get((k_kode, c_norm))
+    if direct:
+        return direct
+
+    best_code, best_ratio = None, 0.0
+    for cand_norm, cand_code in kecs_by_kab.get(k_kode, []):
+        ratio = SequenceMatcher(None, c_norm, cand_norm).ratio()
+        if ratio > best_ratio:
+            best_ratio = ratio
+            best_code = cand_code
+    if best_ratio >= 0.82:
+        return best_code
+
+    for cand_norm, cand_code in kecs_by_prov.get(p_kode, []):
+        if cand_norm == c_norm:
+            return cand_code
+
+    return None
 
 
 class BMKGVerifier:
     def __init__(self):
         self.session = requests.Session()
-        self.session.headers.update({"User-Agent": "KarhutlaRisk-ZoneVerifier/1.1"})
+        self.session.headers.update({"User-Agent": "KarhutlaRisk-ZoneVerifier/2.0"})
         self.cache = {}
         self.consecutive_errors = 0
 
@@ -145,6 +189,16 @@ def save_checkpoint(state: dict):
 
 
 def main():
+    parser = argparse.ArgumentParser(
+        description="Membangun 148 zona pantauan kecamatan bersih (4 zona x 37 provinsi aktif)."
+    )
+    parser.add_argument(
+        "--ignore-checkpoint",
+        action="store_true",
+        help="Abaikan zones_checkpoint.json lama dan seleksi ulang seluruh provinsi dari data FIRMS bersih.",
+    )
+    args = parser.parse_args()
+
     print("1/5. Memuat poligon kecamatan GADM 4.1...", flush=True)
     layers = gpd.list_layers(GADM_GPKG)["name"].tolist()
     adm3_layer = next((l for l in layers if l.endswith("_3")), layers[-1])
@@ -152,14 +206,25 @@ def main():
     print(f"     Layer '{adm3_layer}' dimuat: {len(gdf):,} kecamatan.", flush=True)
 
     gdf["province_name"] = gdf.apply(map_38_provinces, axis=1)
-    gdf["is_urban"] = gdf.apply(is_urban_district, axis=1)
-
     gdf["area_km2"] = (gdf.to_crs("+proj=cea").geometry.area / 1e6).round(2)
     rep_pts = gdf.geometry.representative_point()
     gdf["lat"] = rep_pts.y.round(5)
     gdf["lon"] = rep_pts.x.round(5)
+    gdf["is_urban"] = gdf.apply(is_urban_district, axis=1)
 
-    print("2/5. Menghitung klaster historis FIRMS (2013-2022) per kecamatan...", flush=True)
+    # Eksklusi kecamatan kecil (< 150 km^2) yang titik pusatnya berimpitan dengan kawah gunung api / kilang / smelter
+    gdf["static_site_hit"] = [
+        is_near_static_exclusion_site(lat, lon, extra_margin_km=2.5) if area < 150.0 else None
+        for lat, lon, area in zip(gdf["lat"], gdf["lon"], gdf["area_km2"])
+    ]
+    excluded_static_kecs = int(gdf["static_site_hit"].notna().sum())
+    if excluded_static_kecs > 0:
+        print(
+            f"     Mengecualikan {excluded_static_kecs} kecamatan kecil yang didominasi kawah gunung api / fasilitas industri.",
+            flush=True,
+        )
+
+    print("2/5. Menghitung klaster historis FIRMS bersih (2013-2022) per kecamatan...", flush=True)
     firms = pd.read_parquet(FIRMS_PARQUET, columns=["latitude", "longitude", "year"])
     firms_train = firms[firms["year"] <= 2022].copy()
 
@@ -175,7 +240,7 @@ def main():
     gdf["fire_count_13_22"] = gdf["fire_count_13_22"].fillna(0).astype(int)
     gdf["hist_fire_density"] = (gdf["fire_count_13_22"] / 10.0 / gdf["area_km2"].clip(lower=1.0)).round(5)
 
-    print("3/5. Membangun indeks pencocokan kode Kemendagri...", flush=True)
+    print("3/5. Membangun indeks pencocokan kode Kemendagri (exact + fuzzy pemekaran)...", flush=True)
     wil = pd.read_csv(WILAYAH_CSV)
     prov_df = wil[wil["level"] == 1].copy()
     kab_df = wil[wil["level"] == 2].copy()
@@ -183,26 +248,35 @@ def main():
     desa_df = wil[wil["level"] == 4].copy()
 
     prov_df["p_norm"] = prov_df["nama"].apply(norm_text)
-    prov_code_map = dict(zip(prov_df["p_norm"], prov_df["kode"]))
+    prov_code_map = dict(zip(prov_df["p_norm"], prov_df["kode"].astype(str).str.zfill(2)))
     prov_code_map["diyogyakarta"] = "34"
     prov_code_map["dkijakarta"] = "31"
 
     kab_df["k_norm"] = kab_df["nama"].apply(norm_text)
-    kab_df["p_kode"] = kab_df["kode"].str.split(".").str[0]
+    kab_df["p_kode"] = kab_df["kode"].astype(str).str.split(".").str[0].str.zfill(2)
     kab_lookup = {(r["p_kode"], r["k_norm"]): r["kode"] for _, r in kab_df.iterrows()}
+    kabs_by_prov: dict[str, list[tuple[str, str]]] = {}
+    for _, r in kab_df.iterrows():
+        kabs_by_prov.setdefault(r["p_kode"], []).append((r["k_norm"], r["kode"]))
 
     kec_df["c_norm"] = kec_df["nama"].apply(norm_text)
-    kec_df["k_kode"] = kec_df["kode"].str.rsplit(".", n=1).str[0]
+    kec_df["k_kode"] = kec_df["kode"].astype(str).str.rsplit(".", n=1).str[0]
+    kec_df["p_kode"] = kec_df["kode"].astype(str).str.split(".").str[0].str.zfill(2)
     kec_lookup = {(r["k_kode"], r["c_norm"]): r["kode"] for _, r in kec_df.iterrows()}
+    kecs_by_kab: dict[str, list[tuple[str, str]]] = {}
+    kecs_by_prov: dict[str, list[tuple[str, str]]] = {}
+    for _, r in kec_df.iterrows():
+        kecs_by_kab.setdefault(r["k_kode"], []).append((r["c_norm"], r["kode"]))
+        kecs_by_prov.setdefault(r["p_kode"], []).append((r["c_norm"], r["kode"]))
 
-    desa_df["c_kode"] = desa_df["kode"].str.rsplit(".", n=1).str[0]
+    desa_df["c_kode"] = desa_df["kode"].astype(str).str.rsplit(".", n=1).str[0]
     desa_by_kec = desa_df.groupby("c_kode")["kode"].apply(list).to_dict()
 
     print("4/5. Menyeleksi zona pantauan & memverifikasi kode adm4 ke API BMKG...", flush=True)
-    rural_gdf = gdf[~gdf["is_urban"]].copy()
+    rural_gdf = gdf[(~gdf["is_urban"]) & (gdf["static_site_hit"].isna())].copy()
     all_provs = sorted(gdf["province_name"].unique())
     verifier = BMKGVerifier()
-    checkpoint = load_checkpoint()
+    checkpoint = {} if args.ignore_checkpoint else load_checkpoint()
 
     selected_rows = []
     prov_records = []
@@ -232,9 +306,13 @@ def main():
             "centroid_lon": round(p_cent.x, 5),
         })
 
-        if pname in checkpoint and len(checkpoint[pname]) > 0:
-            selected_rows.extend(checkpoint[pname])
-            print(f"  ({p_idx:02d}/38) [{p_kode}] {pname}: {len(checkpoint[pname])}/{ZONES_PER_PROVINCE} zona (dari checkpoint)", flush=True)
+        if pname in checkpoint and len(checkpoint[pname]) >= ZONES_PER_PROVINCE:
+            selected_rows.extend(checkpoint[pname][:ZONES_PER_PROVINCE])
+            print(
+                f"  ({p_idx:02d}/38) [{p_kode}] {pname}: "
+                f"{len(checkpoint[pname][:ZONES_PER_PROVINCE])}/{ZONES_PER_PROVINCE} zona (dari checkpoint)",
+                flush=True,
+            )
             continue
 
         print(f"  ({p_idx:02d}/38) [{p_kode}] {pname}: mencari zona...", end="", flush=True)
@@ -247,7 +325,7 @@ def main():
         picked_gids = set()
         api_checks = 0
 
-        for dist_thresh in [MIN_DIST_DEG, 0.12, 0.0]:
+        for dist_thresh in [MIN_DIST_DEG, 0.14, 0.0]:
             if len(prov_zones) >= ZONES_PER_PROVINCE or api_checks >= MAX_API_CHECKS_PER_PROV:
                 break
             for _, row in candidates.iterrows():
@@ -263,10 +341,15 @@ def main():
                 if too_close:
                     continue
 
-                k_kode = kab_lookup.get((p_kode, norm_text(row["NAME_2"])))
+                k_kode = resolve_kabupaten_code(p_kode, row["NAME_2"], kab_lookup, kabs_by_prov)
                 if not k_kode:
                     continue
-                c_kode = kec_lookup.get((k_kode, norm_text(row["NAME_3"])))
+                if is_kemendagri_urban_kota(k_kode, float(row["area_km2"])):
+                    continue
+
+                c_kode = resolve_kecamatan_code(
+                    p_kode, k_kode, row["NAME_3"], kec_lookup, kecs_by_kab, kecs_by_prov
+                )
                 if not c_kode or c_kode not in desa_by_kec:
                     continue
 
@@ -274,7 +357,7 @@ def main():
                 print(".", end="", flush=True)
 
                 valid_adm4 = None
-                for cand_adm4 in desa_by_kec[c_kode][:2]:
+                for cand_adm4 in desa_by_kec[c_kode][:3]:
                     if verifier.check(cand_adm4):
                         valid_adm4 = cand_adm4
                         break
@@ -326,9 +409,9 @@ def main():
     poly_gdf["geometry"] = poly_gdf["geometry"].simplify(tolerance=0.002, preserve_topology=True)
     poly_gdf.to_file(OUT_GEOJSON, driver="GeoJSON")
 
-    print(f"\n=== SELESAI LANGKAH 1B ===", flush=True)
+    print("\n=== SELESAI SELEKSI ZONA BERSIH (P1-P2) ===", flush=True)
     print(f"Total Provinsi      : {len(provs_df)} (37 pantauan aktif + 1 urban masked)", flush=True)
-    print(f"Total Zona Pantauan : {len(zones_df)} kecamatan (target PRD: 114-150)", flush=True)
+    print(f"Total Zona Pantauan : {len(zones_df)} kecamatan (target penuh: 148)", flush=True)
     print(f"Ukuran GeoJSON      : {OUT_GEOJSON.stat().st_size / 1e6:.2f} MB", flush=True)
     print(f"File Output         : {OUT_ZONES_CSV}, {OUT_PROVS_CSV}, {OUT_GEOJSON}", flush=True)
 
