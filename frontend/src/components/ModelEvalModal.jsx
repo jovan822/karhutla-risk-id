@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Award, BarChart3, CheckCircle2, X } from 'lucide-react'
+import { Activity, Award, BarChart3, CheckCircle2, X } from 'lucide-react'
 import {
   FEATURE_LABELS,
   SPATIAL_PLAN_B_FEATURES,
+  formatDateId,
   formatPercent,
 } from '../utils/riskHelpers'
 
@@ -22,7 +23,12 @@ function getFeatureCount(modelRow, fallback) {
   return fallback
 }
 
-export default function ModelEvalModal({ open, onClose, evaluations }) {
+function formatMetricNum(val) {
+  if (val === null || val === undefined || Number.isNaN(Number(val))) return '—'
+  return Number(val).toFixed(4)
+}
+
+export default function ModelEvalModal({ open, onClose, evaluations, liveMetrics = null }) {
   const activeWinner = useMemo(
     () => evaluations.find((m) => m.is_active) || evaluations[0] || null,
     [evaluations]
@@ -146,6 +152,36 @@ export default function ModelEvalModal({ open, onClose, evaluations }) {
                     {Number(activeWinner.f1_score).toFixed(4)} / {winnerF15.toFixed(4)}
                   </strong>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Ringkasan Verifikasi Live 30 Hari Terakhir (Drift Monitoring vs NASA FIRMS) */}
+          {liveMetrics && Number(liveMetrics.total_samples) > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-500/30 bg-sky-950/20 p-4">
+              <div className="flex items-center gap-3">
+                <Activity className="h-6 w-6 shrink-0 text-sky-400" />
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-sky-300">
+                      Verifikasi Live {liveMetrics.window_days} Hari Berjalan (vs NASA FIRMS)
+                    </span>
+                    <span className="text-[11px] text-slate-400">
+                      {formatDateId(liveMetrics.date_start)} – {formatDateId(liveMetrics.date_end)}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-slate-300">
+                    {Number(liveMetrics.total_samples).toLocaleString('id-ID')} zona-hari terverifikasi (
+                    {Number(liveMetrics.positive_samples).toLocaleString('id-ID')} hari api aktual) •
+                    Precision <strong>{formatMetricNum(liveMetrics.precision)}</strong> •
+                    Recall <strong>{formatMetricNum(liveMetrics.recall)}</strong> •
+                    PR-AUC <strong>{formatMetricNum(liveMetrics.pr_auc)}</strong> •
+                    Brier <strong>{formatMetricNum(liveMetrics.brier_score)}</strong>
+                  </p>
+                </div>
+              </div>
+              <div className="text-right text-[11px] text-slate-400">
+                TP {liveMetrics.tp} • FP {liveMetrics.fp} • FN {liveMetrics.fn} • TN {liveMetrics.tn}
               </div>
             </div>
           )}

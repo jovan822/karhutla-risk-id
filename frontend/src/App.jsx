@@ -44,6 +44,7 @@ export default function App() {
   const [activeHotspots, setActiveHotspots] = useState([])
   const [hotspotAreas, setHotspotAreas] = useState([])
   const [evaluations, setEvaluations] = useState([])
+  const [liveMetrics, setLiveMetrics] = useState(null)
   const [provincesGeo, setProvincesGeo] = useState(null)
   const [zonesGeo, setZonesGeo] = useState(null)
   const zonesGeoLoadingRef = useRef(false)
@@ -97,6 +98,7 @@ export default function App() {
         hsRes,
         hsAreaRes,
         evalRes,
+        liveMetricRes,
         provGeoResp,
       ] = await Promise.all([
         supabase.from('provinces').select('*').order('name'),
@@ -114,6 +116,7 @@ export default function App() {
           .limit(3000),
         supabase.from('active_hotspot_areas').select('*'),
         supabase.from('model_evaluations').select('*').order('id'),
+        supabase.from('live_verification_metrics').select('*').eq('window_days', 30).maybeSingle(),
         fetch('/data/provinces_38.geojson'),
       ])
 
@@ -162,6 +165,7 @@ export default function App() {
       setActiveHotspots(hsRes.data || [])
       setHotspotAreas(hsAreaRes.data || [])
       setEvaluations(evalRes.data || [])
+      setLiveMetrics(liveMetricRes.error ? null : liveMetricRes.data || null)
       setProvincesGeo(provGeoJson)
       setIsDataStale(stale)
 
@@ -720,6 +724,7 @@ export default function App() {
             open={evalModalOpen}
             onClose={() => setEvalModalOpen(false)}
             evaluations={evaluations}
+            liveMetrics={liveMetrics}
           />
         </Suspense>
       )}

@@ -53,6 +53,12 @@ from shapely.ops import unary_union
 from sklearn.exceptions import InconsistentVersionWarning
 from supabase import create_client
 
+from live_ops import (
+    build_alert_digest,
+    compute_live_verification_metrics,
+    extract_local_hotspot_counts,
+    send_webhook_alert,
+)
 from ml_utils import (  # noqa: F401
     WIB,
     WIT,
@@ -73,6 +79,10 @@ load_dotenv()
 SUPABASE_URL = os.environ["SUPABASE_URL"]
 SUPABASE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
 FIRMS_MAP_KEY = os.environ.get("FIRMS_MAP_KEY", "").strip()
+ALERT_WEBHOOK_URL = os.environ.get("ALERT_WEBHOOK_URL", "").strip()
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+DASHBOARD_URL = os.environ.get("DASHBOARD_URL", "https://hotspotriskid.vercel.app").strip()
 
 MODEL_PATH = REPO_ROOT / "models" / "winner_model.joblib"
 ZONES_GEOJSON = REPO_ROOT / "data" / "processed" / "monitoring_zones.geojson"
@@ -458,10 +468,191 @@ def upsert_daily_predictions_resilient(sb, pred_upserts: list[dict]):
             raise
 
 
-def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
+def _is_missing_db_object_error(exc: Exception, obj_name: str) -> bool:
+    err = str(exc)
+    return any(tok in err for tok in ("PGRST202", "PGRST205", "42883", "42P01", obj_name))
+
+
+def replace_active_hotspots_atomic(sb, hotspot_rows: list[dict], area_rows: list[dict]) -> bool:
+    """
+    Mengganti isi active_hotspots & active_hotspot_areas secara atomik via PostgreSQL RPC.
+    Fallback otomatis ke insert+delete bila RPC belum dimigrasi di Supabase.
+    """
+    try:
+        sb.rpc(
+            "replace_active_hotspots",
+            {"p_hotspots": hotspot_rows, "p_areas": area_rows},
+        ).execute()
+        return True
+    except Exception as exc:
+        if not _is_missing_db_object_error(exc, "replace_active_hotspots"):
+            raise
+
+        old_hotspot_ids = fetch_existing_hotspot_ids(sb)
+        for i in range(0, len(hotspot_rows), 500):
+            sb.table("active_hotspots").insert(hotspot_rows[i : i + 500]).execute()
+        if old_hotspot_ids:
+            for i in range(0, len(old_hotspot_ids), 500):
+                sb.table("active_hotspots").delete().in_("id", old_hotspot_ids[i : i + 500]).execute()
+
+        if area_rows:
+            active_pids = {r["province_id"] for r in area_rows}
+            sb.table("active_hotspot_areas").upsert(area_rows).execute()
+            existing_areas = sb.table("active_hotspot_areas").select("province_id").execute().data or []
+            stale_pids = [r["province_id"] for r in existing_areas if r["province_id"] not in active_pids]
+            if stale_pids:
+                sb.table("active_hotspot_areas").delete().in_("province_id", stale_pids).execute()
+        else:
+            sb.table("active_hotspot_areas").delete().neq("province_id", "").execute()
+
+        print(
+            "  [INFO] RPC replace_active_hotspots belum dimigrasi di Supabase; "
+            "memakai fallback non-atomik (jalankan supabase/schema.sql)."
+        )
+        return False
+
+
+def fetch_prediction_archive_window(sb, start_date: str) -> list[dict]:
+    """Menarik baris prediction_archive sejak start_date dengan paginasi (>1000 baris)."""
+    all_rows = []
+    page_size = 1000
+    offset = 0
+    while True:
+        resp = (
+            sb.table("prediction_archive")
+            .select(
+                "zone_id, forecast_date, prob_calibrated, risk_category, "
+                "decision_threshold, observed_hotspot_count, observed_fire"
+            )
+            .gte("forecast_date", start_date)
+            .order("forecast_date", desc=False)
+            .range(offset, offset + page_size - 1)
+            .execute()
+        )
+        batch = resp.data or []
+        all_rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return all_rows
+
+
+def archive_and_verify_predictions(
+    sb,
+    pred_upserts: list[dict],
+    firms_hotspots: list[dict] | None,
+    zones: list[dict],
+    decision_threshold: float,
+    model_name: str,
+    now_wib: datetime,
+):
+    """
+    Mengarsipkan snapshot prediksi H+0 ke prediction_archive, memverifikasi hasil terhadap
+    FIRMS NRT 24 jam, dan memperbarui metrik live 30 hari di live_verification_metrics.
+    """
+    today_wib = now_wib.date()
+    today_iso = today_wib.isoformat()
+    now_iso = now_wib.isoformat()
+
+    try:
+        archive_rows = [
+            {
+                "zone_id": r["zone_id"],
+                "forecast_date": r["forecast_date"],
+                "prob_calibrated": r["prob_calibrated"],
+                "risk_category": r["risk_category"],
+                "decision_threshold": decision_threshold,
+                "model_name": model_name,
+                "archived_at": now_iso,
+            }
+            for r in (pred_upserts or [])
+            if int(r.get("horizon", -1)) == 0
+        ]
+        for i in range(0, len(archive_rows), 500):
+            sb.table("prediction_archive").upsert(archive_rows[i : i + 500]).execute()
+
+        if archive_rows:
+            print(f"  [ARSIP] {len(archive_rows)} snapshot prediksi H+0 disimpan ke prediction_archive.")
+
+        if firms_hotspots is None:
+            print("  [VERIFIKASI LIVE] Dilewati karena feed FIRMS tidak tersedia pada siklus ini.")
+            return
+
+        zone_tz_map = {z["zone_id"]: get_province_tz(z["province_id"]) for z in zones}
+        counts_by_key = extract_local_hotspot_counts(firms_hotspots, zone_tz_map, default_tz=WIB)
+
+        window_start_iso = (today_wib - timedelta(days=30)).isoformat()
+        archive_window = fetch_prediction_archive_window(sb, window_start_iso)
+
+        verif_updates = []
+        verified_30d = []
+        for row in archive_window:
+            zid = row["zone_id"]
+            fdate = str(row["forecast_date"])[:10]
+            cnt = counts_by_key.get((zid, fdate), 0)
+            prev_cnt = row.get("observed_hotspot_count")
+            prev_fire = row.get("observed_fire")
+
+            new_fire = prev_fire
+            new_cnt = prev_cnt
+            if cnt > 0:
+                new_cnt = max(int(prev_cnt or 0), cnt)
+                new_fire = True
+            elif fdate < today_iso and prev_fire is None:
+                # Hari lokal telah selesai tanpa hotspot FIRMS -> finalisasi sebagai 0 api
+                new_cnt = 0
+                new_fire = False
+
+            if new_fire != prev_fire or new_cnt != prev_cnt:
+                verif_updates.append({
+                    "zone_id": zid,
+                    "forecast_date": fdate,
+                    "prob_calibrated": row["prob_calibrated"],
+                    "risk_category": row["risk_category"],
+                    "decision_threshold": row.get("decision_threshold") or decision_threshold,
+                    "observed_hotspot_count": new_cnt,
+                    "observed_fire": new_fire,
+                    "verified_at": now_iso,
+                })
+                row = {**row, "observed_hotspot_count": new_cnt, "observed_fire": new_fire}
+
+            if fdate < today_iso and row.get("observed_fire") is not None:
+                verified_30d.append(row)
+
+        for i in range(0, len(verif_updates), 500):
+            sb.table("prediction_archive").upsert(verif_updates[i : i + 500]).execute()
+
+        # Retensi 90 hari agar ukuran tabel arsip tetap ringan
+        sb.table("prediction_archive").delete().lt(
+            "forecast_date", (today_wib - timedelta(days=90)).isoformat()
+        ).execute()
+
+        metrics = compute_live_verification_metrics(verified_30d, window_days=30)
+        if metrics:
+            metrics["updated_at"] = now_iso
+            sb.table("live_verification_metrics").upsert(metrics).execute()
+            print(
+                f"  [VERIFIKASI LIVE 30H] {metrics['total_samples']} sampel "
+                f"({metrics['positive_samples']} hari api) | "
+                f"Prec={metrics['precision']} | Rec={metrics['recall']} | "
+                f"PR-AUC={metrics['pr_auc']} | Brier={metrics['brier_score']}"
+            )
+    except Exception as exc:
+        if _is_missing_db_object_error(exc, "prediction_archive") or _is_missing_db_object_error(
+            exc, "live_verification_metrics"
+        ):
+            print(
+                "  [INFO] Tabel prediction_archive / live_verification_metrics belum dimigrasi di Supabase "
+                "(jalankan supabase/schema.sql untuk mengaktifkan drift monitoring)."
+            )
+        else:
+            print(f"  [WARN ARSIP/VERIFIKASI] Gagal memperbarui arsip verifikasi live: {exc}")
+
+
+def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime) -> list[dict] | None:
     if not FIRMS_MAP_KEY:
         print("[SKIP FIRMS] FIRMS_MAP_KEY belum diatur.")
-        return
+        return None
 
     print("Menarik titik panas aktif 24 jam NASA FIRMS (VIIRS_SNPP_NRT)...")
     url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{FIRMS_MAP_KEY}/VIIRS_SNPP_NRT/95,-11,141,6/1"
@@ -471,7 +662,7 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
     text = resp.text.strip()
     if not text or "latitude" not in text.splitlines()[0]:
         print("  Tidak ada respon CSV valid dari FIRMS; mempertahankan data sebelumnya.")
-        return
+        return None
 
     df = pd.read_csv(io.StringIO(text))
     df["confidence"] = df["confidence"].astype(str).str.strip().str.lower()
@@ -495,15 +686,11 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
                 f"  [FILTER NRT STATIS] Aktif — 0 dari {excl_audit['input_count']} titik panas berada di radius eksklusi."
             )
 
-    old_hotspot_ids = fetch_existing_hotspot_ids(sb)
-
     if df.empty:
-        if old_hotspot_ids:
-            for i in range(0, len(old_hotspot_ids), 500):
-                sb.table("active_hotspots").delete().in_("id", old_hotspot_ids[i : i + 500]).execute()
-        sb.table("active_hotspot_areas").delete().neq("province_id", "").execute()
-        print("  0 titik panas vegetasi aktif (confidence nominal/high) dalam 24 jam terakhir.")
-        return
+        atomic_ok = replace_active_hotspots_atomic(sb, [], [])
+        mode = "atomic RPC" if atomic_ok else "fallback"
+        print(f"  0 titik panas vegetasi aktif (confidence nominal/high) dalam 24 jam terakhir ({mode}).")
+        return []
 
     df["pt_id"] = np.arange(len(df))
     half_deg = 0.00169
@@ -583,9 +770,7 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
 
     batch_ts = now_wib.isoformat()
     area_rows = []
-    active_pids = set()
     for pid, geom_list in polys_by_prov.items():
-        active_pids.add(pid)
         merged = unary_union(geom_list)
         merged_gs = gpd.GeoSeries([merged], crs="EPSG:4326").to_crs("+proj=cea")
         area_km2 = round(float(merged_gs.area.iloc[0] / 1e6), 4)
@@ -597,26 +782,12 @@ def sync_active_hotspots(sb, zones_gdf: gpd.GeoDataFrame, now_wib: datetime):
             "updated_at": batch_ts,
         })
 
-    for i in range(0, len(hotspot_rows), 500):
-        sb.table("active_hotspots").insert(hotspot_rows[i : i + 500]).execute()
-
-    if old_hotspot_ids:
-        for i in range(0, len(old_hotspot_ids), 500):
-            sb.table("active_hotspots").delete().in_("id", old_hotspot_ids[i : i + 500]).execute()
-
-    if area_rows:
-        sb.table("active_hotspot_areas").upsert(area_rows).execute()
-        existing_areas = sb.table("active_hotspot_areas").select("province_id").execute().data or []
-        stale_pids = [r["province_id"] for r in existing_areas if r["province_id"] not in active_pids]
-        if stale_pids:
-            sb.table("active_hotspot_areas").delete().in_("province_id", stale_pids).execute()
-    else:
-        sb.table("active_hotspot_areas").delete().neq("province_id", "").execute()
-
+    atomic_ok = replace_active_hotspots_atomic(sb, hotspot_rows, area_rows)
+    mode = "atomic RPC" if atomic_ok else "fallback"
     print(
-        f"  {len(hotspot_rows)} titik panas aktif baru tersimpan "
-        f"({len(old_hotspot_ids)} titik lama dibersihkan) & {len(area_rows)} ringkasan provinsi diperbarui."
+        f"  {len(hotspot_rows)} titik panas aktif & {len(area_rows)} ringkasan provinsi diperbarui ({mode})."
     )
+    return hotspot_rows
 
 
 def main():
@@ -835,12 +1006,12 @@ def main():
             f"  [INFO] Reindex kalender 30 hari mengisi celah tanggal bolong pada {interpolated_zones_cnt} zona."
         )
 
+    pred_upserts = []
     if feature_rows:
         X_live = pd.DataFrame(feature_rows, columns=feature_cols)
         raw_probs = base_model.predict_proba(X_live)[:, 1]
         cal_probs = calibrator.transform(raw_probs)
 
-        pred_upserts = []
         for (zid, fdate, h, fdict), prob in zip(meta_rows, cal_probs):
             p_val = round(float(prob), 4)
             pred_upserts.append({
@@ -882,11 +1053,50 @@ def main():
             "obs_date", (today_wib - timedelta(days=45)).isoformat()
         ).execute()
 
+    firms_hotspots = None
     try:
         zones_gdf = gpd.read_file(ZONES_GEOJSON)
-        sync_active_hotspots(sb, zones_gdf, now_wib)
+        firms_hotspots = sync_active_hotspots(sb, zones_gdf, now_wib)
     except Exception as exc:
         print(f"[WARN FIRMS] Sinkronisasi titik panas aktif gagal, prediksi cuaca tetap aman: {exc}")
+
+    archive_and_verify_predictions(
+        sb,
+        pred_upserts=pred_upserts,
+        firms_hotspots=firms_hotspots,
+        zones=zones,
+        decision_threshold=decision_threshold,
+        model_name=str(artifact.get("model_name") or ""),
+        now_wib=now_wib,
+    )
+
+    # Notifikasi peringatan dini opsional (hanya berjalan bila secret webhook/Telegram dikonfigurasi)
+    has_alert_channel = bool(ALERT_WEBHOOK_URL or (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID))
+    if pred_upserts and has_alert_channel:
+        prev_h0_by_zone = {}
+        for (zid_k, _), row in sorted(existing_h0_map.items(), key=lambda kv: kv[0][1]):
+            prev_h0_by_zone[zid_k] = row
+        zones_by_id = {z["zone_id"]: z for z in zones}
+        alert_msg = build_alert_digest(
+            pred_upserts,
+            prev_h0_by_zone=prev_h0_by_zone,
+            zones_by_id=zones_by_id,
+            now_wib=now_wib,
+            dashboard_url=DASHBOARD_URL,
+        )
+        if alert_msg:
+            try:
+                sent = send_webhook_alert(
+                    alert_msg,
+                    webhook_url=ALERT_WEBHOOK_URL,
+                    telegram_bot_token=TELEGRAM_BOT_TOKEN,
+                    telegram_chat_id=TELEGRAM_CHAT_ID,
+                )
+                print(f"  [ALERT] Ringkasan peringatan dini terkirim ke: {', '.join(sent)}.")
+            except Exception as exc:
+                print(f"  [WARN ALERT] Pengiriman notifikasi gagal (prediksi tetap tersimpan): {exc}")
+        else:
+            print("  [ALERT] 0 zona berstatus Ekstrem atau melonjak >=2 tingkat; tidak mengirim notifikasi.")
 
     print("=== PIPELINE CRON SELESAI ===")
 
