@@ -1,15 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  DEFAULT_DECISION_THRESHOLD,
   FEATURE_LABELS,
   SPATIAL_PLAN_B_FEATURES,
   buildProvinceSummaries,
+  buildViewSearch,
   classifyRisk,
   computeHotspotUnionArea,
   escapeHtml,
   getRiskStyle,
   getRiskThresholds,
   normalizeProvId,
+  parseViewParams,
 } from '../src/utils/riskHelpers.js'
 
 test('normalizeProvId pads single-digit codes to 2 characters', () => {
@@ -18,7 +21,10 @@ test('normalizeProvId pads single-digit codes to 2 characters', () => {
   assert.equal(normalizeProvId(null), '')
 })
 
-test('getRiskThresholds & classifyRisk follow active ML decision threshold (0.18)', () => {
+test('getRiskThresholds & classifyRisk follow default v2 threshold (0.19) and custom thresholds', () => {
+  assert.equal(DEFAULT_DECISION_THRESHOLD, 0.19)
+  assert.deepEqual(getRiskThresholds(), { sedang: 0.19, tinggi: 0.45, ekstrem: 0.72 })
+
   const t = getRiskThresholds(0.18)
   assert.deepEqual(t, { sedang: 0.18, tinggi: 0.45, ekstrem: 0.72 })
 
@@ -102,4 +108,19 @@ test('v2 feature labels and spatial feature set are registered', () => {
   assert.ok(SPATIAL_PLAN_B_FEATURES.has('zone_month_fire_rate_norm'))
   assert.ok(SPATIAL_PLAN_B_FEATURES.has('drought_exposure_norm'))
   assert.ok(SPATIAL_PLAN_B_FEATURES.has('log_area_km2'))
+})
+
+test('parseViewParams & buildViewSearch validate and serialize deep-link params', () => {
+  assert.deepEqual(parseViewParams('?prov=62&zone=z052&h=2'), {
+    h: 2,
+    prov: '62',
+    zone: 'Z052',
+  })
+  assert.deepEqual(parseViewParams('?prov=<script>&zone=bad&h=99'), {
+    h: 0,
+    prov: null,
+    zone: null,
+  })
+  assert.equal(buildViewSearch({ prov: '62', zone: 'Z052', h: 1 }), '?prov=62&zone=Z052&h=1')
+  assert.equal(buildViewSearch({ prov: null, zone: null, h: 0 }), '')
 })

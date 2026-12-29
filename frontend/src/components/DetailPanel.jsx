@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import {
+  DEFAULT_DECISION_THRESHOLD,
   computeHotspotUnionArea,
   formatDateId,
   formatPercent,
@@ -38,7 +39,7 @@ export default function DetailPanel({
   selectedZone,
   predictions,
   activeHotspots,
-  activeThreshold = 0.22,
+  activeThreshold = DEFAULT_DECISION_THRESHOLD,
   horizon,
   onSelectHorizon,
   onSelectZone,

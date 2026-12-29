@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   BarChart3,
@@ -16,16 +16,19 @@ import { isSupabaseConfigured, supabase } from './lib/supabase'
 import MapView from './components/MapView'
 import SearchBar from './components/SearchBar'
 import DetailPanel from './components/DetailPanel'
-import ModelEvalModal from './components/ModelEvalModal'
 import {
+  DEFAULT_DECISION_THRESHOLD,
   buildProvinceSummaries,
+  buildViewSearch,
   formatDateTimeWib,
   formatPercent,
   getRiskStyle,
   getRiskThresholds,
   normalizeProvId,
+  parseViewParams,
 } from './utils/riskHelpers'
 
+const ModelEvalModal = lazy(() => import('./components/ModelEvalModal'))
 const STALE_DATA_THRESHOLD_MS = 24 * 60 * 60 * 1000
 
 export default function App() {
@@ -42,8 +45,9 @@ export default function App() {
   const [provincesGeo, setProvincesGeo] = useState(null)
   const [zonesGeo, setZonesGeo] = useState(null)
   const zonesGeoLoadingRef = useRef(false)
+  const urlHydratedRef = useRef(false)
 
-  const [horizon, setHorizon] = useState(0)
+  const [horizon, setHorizon] = useState(() => parseViewParams(window.location.search).h)
   const [showHeatmap, setShowHeatmap] = useState(true)
   const [showHotspots, setShowHotspots] = useState(true)
   const [basemap, setBasemap] = useState('dark')
@@ -54,9 +58,9 @@ export default function App() {
   const [evalModalOpen, setEvalModalOpen] = useState(false)
   const [mobileInfoOpen, setMobileInfoOpen] = useState(false)
 
-  // Lazy-load poligon kecamatan (601 KB) hanya saat dibutuhkan (zoom >= 7 atau pilih kecamatan)
+  // Lazy-load poligon kecamatan (637 KB) hanya saat dibutuhkan (zoom >= 7 atau pilih kecamatan)
   const ensureZonesGeoLoaded = useCallback(async () => {
-    if (zonesGeo || zonesGeoLoadingRef.current) return
+    if (zonesGeoLoadingRef.current) return
     zonesGeoLoadingRef.current = true
     try {
       const resp = await fetch('/data/monitoring_zones.geojson')
@@ -66,11 +70,10 @@ export default function App() {
       const geo = await resp.json()
       setZonesGeo(geo)
     } catch (err) {
-      console.warn('Lazy-load monitoring_zones.geojson gagal:', err)
-    } finally {
       zonesGeoLoadingRef.current = false
+      console.warn('Lazy-load monitoring_zones.geojson gagal:', err)
     }
-  }, [zonesGeo])
+  }, [])
 
   const loadAllData = useCallback(async ({ resetStatus = true } = {}) => {
     if (resetStatus) {
@@ -147,14 +150,50 @@ export default function App() {
       const newestMs = newestUpdatedAt ? new Date(newestUpdatedAt).getTime() : NaN
       const stale = !Number.isNaN(newestMs) && Date.now() - newestMs > STALE_DATA_THRESHOLD_MS
 
-      setProvinces(provRes.data || [])
-      setZones(zoneRes.data || [])
+      const loadedProvs = provRes.data || []
+      const loadedZones = zoneRes.data || []
+
+      setProvinces(loadedProvs)
+      setZones(loadedZones)
       setPredictions(latestPreds)
       setActiveHotspots(hsRes.data || [])
       setHotspotAreas(hsAreaRes.data || [])
       setEvaluations(evalRes.data || [])
       setProvincesGeo(provGeoJson)
       setIsDataStale(stale)
+
+      // Terapkan deep-link URL (?prov=...&zone=...&h=...) sekali setelah master wilayah siap
+      if (!urlHydratedRef.current) {
+        urlHydratedRef.current = true
+        const { prov: urlProv, zone: urlZone } = parseViewParams(window.location.search)
+        const matchedZone = urlZone ? loadedZones.find((z) => z.zone_id === urlZone) : null
+        if (matchedZone) {
+          ensureZonesGeoLoaded()
+          setSelectedProvinceId(normalizeProvId(matchedZone.province_id))
+          setSelectedZone(matchedZone)
+          setFlyTarget({
+            lat: Number(matchedZone.lat),
+            lon: Number(matchedZone.lon),
+            zoom: 10,
+            ts: Date.now(),
+          })
+        } else if (urlProv) {
+          const matchedProv = loadedProvs.find(
+            (p) => normalizeProvId(p.province_id) === urlProv
+          )
+          if (matchedProv) {
+            setSelectedProvinceId(urlProv)
+            if (matchedProv.centroid_lat && matchedProv.centroid_lon) {
+              setFlyTarget({
+                lat: Number(matchedProv.centroid_lat),
+                lon: Number(matchedProv.centroid_lon),
+                zoom: 7,
+                ts: Date.now(),
+              })
+            }
+          }
+        }
+      }
     } catch (err) {
       setErrorMsg(
         err?.message ||
@@ -163,7 +202,7 @@ export default function App() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [ensureZonesGeoLoaded])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -172,13 +211,29 @@ export default function App() {
     return () => window.clearTimeout(timer)
   }, [loadAllData])
 
+  useEffect(() => {
+    if (loading) return
+    const nextSearch = buildViewSearch({
+      prov: selectedProvinceId,
+      zone: selectedZone?.zone_id || null,
+      h: horizon,
+    })
+    if (window.location.search !== nextSearch) {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${nextSearch}${window.location.hash}`
+      )
+    }
+  }, [loading, selectedProvinceId, selectedZone, horizon])
+
   const winnerModel = useMemo(
     () => evaluations.find((m) => m.is_active) || evaluations[0] || null,
     [evaluations]
   )
 
   const activeThreshold = useMemo(
-    () => Number(winnerModel?.decision_threshold ?? 0.22),
+    () => Number(winnerModel?.decision_threshold ?? DEFAULT_DECISION_THRESHOLD),
     [winnerModel]
   )
 
@@ -606,12 +661,16 @@ export default function App() {
         }}
       />
 
-      {/* Modal Evaluasi Model ML (FR-07) */}
-      <ModelEvalModal
-        open={evalModalOpen}
-        onClose={() => setEvalModalOpen(false)}
-        evaluations={evaluations}
-      />
+      {/* Modal Evaluasi Model ML (FR-07, lazy-loaded saat dibuka) */}
+      {evalModalOpen && (
+        <Suspense fallback={null}>
+          <ModelEvalModal
+            open={evalModalOpen}
+            onClose={() => setEvalModalOpen(false)}
+            evaluations={evaluations}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

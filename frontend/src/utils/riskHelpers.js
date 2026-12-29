@@ -1,18 +1,20 @@
+export const DEFAULT_DECISION_THRESHOLD = 0.19
+
 export function normalizeProvId(id) {
   if (id === null || id === undefined) return ''
   return String(id).trim().padStart(2, '0')
 }
 
-export function getRiskThresholds(decisionThreshold = 0.22) {
+export function getRiskThresholds(decisionThreshold = DEFAULT_DECISION_THRESHOLD) {
   const parsed = Number(decisionThreshold)
-  const base = Number.isFinite(parsed) && parsed > 0 ? parsed : 0.22
+  const base = Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_DECISION_THRESHOLD
   const sedang = Number(base.toFixed(2))
   const tinggi = Math.max(Number((sedang + 0.22).toFixed(2)), 0.45)
   const ekstrem = Math.max(Number((tinggi + 0.25).toFixed(2)), 0.72)
   return { sedang, tinggi, ekstrem }
 }
 
-export function classifyRisk(prob, decisionThreshold = 0.22) {
+export function classifyRisk(prob, decisionThreshold = DEFAULT_DECISION_THRESHOLD) {
   if (prob === null || prob === undefined || Number.isNaN(Number(prob))) {
     return 'Menunggu Data'
   }
@@ -24,7 +26,7 @@ export function classifyRisk(prob, decisionThreshold = 0.22) {
   return 'Rendah'
 }
 
-export function getRiskStyle(prob, isUrbanMasked = false, decisionThreshold = 0.22) {
+export function getRiskStyle(prob, isUrbanMasked = false, decisionThreshold = DEFAULT_DECISION_THRESHOLD) {
   if (isUrbanMasked) {
     return {
       label: 'Zona Perkotaan',
@@ -251,7 +253,7 @@ export function buildProvinceSummaries(
   predictions,
   hotspotAreas,
   horizon,
-  decisionThreshold = 0.22
+  decisionThreshold = DEFAULT_DECISION_THRESHOLD
 ) {
   const predByZone = new Map()
   for (const p of predictions) {
@@ -323,4 +325,26 @@ export function buildProvinceSummaries(
   }
 
   return summaryMap
+}
+
+export function parseViewParams(search = '') {
+  const params = new URLSearchParams(search)
+  const rawH = Number(params.get('h'))
+  const h = Number.isInteger(rawH) && rawH >= 0 && rawH <= 2 ? rawH : 0
+  const rawProv = params.get('prov')?.trim() || ''
+  const rawZone = params.get('zone')?.trim() || ''
+  return {
+    h,
+    prov: /^\d{1,2}$/.test(rawProv) ? normalizeProvId(rawProv) : null,
+    zone: /^Z\d{3,4}$/i.test(rawZone) ? rawZone.toUpperCase() : null,
+  }
+}
+
+export function buildViewSearch({ prov = null, zone = null, h = 0 } = {}) {
+  const params = new URLSearchParams()
+  if (prov) params.set('prov', normalizeProvId(prov))
+  if (zone) params.set('zone', String(zone).trim().toUpperCase())
+  if (h === 1 || h === 2) params.set('h', String(h))
+  const qs = params.toString()
+  return qs ? `?${qs}` : ''
 }
