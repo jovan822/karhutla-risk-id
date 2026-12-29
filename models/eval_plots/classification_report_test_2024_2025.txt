@@ -1,8 +1,8 @@
                       precision    recall  f1-score   support
 
-Aman / Tidak Api (0)     0.9617    0.8890    0.9239     99352
- Kebakaran / Api (1)     0.3254    0.6020    0.4224      8836
+Aman / Tidak Api (0)     0.9635    0.9175    0.9400     99352
+ Kebakaran / Api (1)     0.3965    0.6092    0.4804      8836
 
-            accuracy                         0.8656    108188
-           macro avg     0.6436    0.7455    0.6732    108188
-        weighted avg     0.9097    0.8656    0.8830    108188
+            accuracy                         0.8924    108188
+           macro avg     0.6800    0.7634    0.7102    108188
+        weighted avg     0.9172    0.8924    0.9024    108188

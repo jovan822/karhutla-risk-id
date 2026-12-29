@@ -383,6 +383,61 @@ class TestV3Features(unittest.TestCase):
         self.assertAlmostEqual(float(with_clim["oni_nino34"].iloc[0]), 2.0, places=5)
         self.assertAlmostEqual(float(with_clim["dmi_iod"].iloc[0]), 0.9, places=5)
 
+    def test_live_fire_persistence_and_island_mapping(self):
+        from datetime import date
+
+        self.assertEqual(self.v3.map_province_to_island("14"), "Sumatera")
+        self.assertEqual(self.v3.map_province_to_island("62"), "Kalimantan")
+        self.assertEqual(self.v3.map_province_to_island("35"), "Jawa-Bali-Nusra")
+        self.assertEqual(self.v3.map_province_to_island("73"), "Sulawesi-Maluku")
+        self.assertEqual(self.v3.map_province_to_island("93"), "Papua")
+
+        zones = [
+            {"zone_id": "Z001", "lat": -2.0, "lon": 113.0},
+            {"zone_id": "Z002", "lat": -2.2, "lon": 113.0},  # ~22 km dari Z001
+            {"zone_id": "Z003", "lat": -2.0, "lon": 122.0},  # jauh
+        ]
+        archive_rows = [
+            {"zone_id": "Z001", "forecast_date": "2026-08-10", "observed_hotspot_count": 4, "observed_fire": True},
+            {"zone_id": "Z002", "forecast_date": "2026-08-11", "observed_hotspot_count": 6, "observed_fire": True},
+        ]
+        # FIRMS aktif hari ini (2026-08-13) tidak boleh bocor ke <= H-1; tapi 2026-08-12 boleh
+        active_counts = {
+            ("Z001", "2026-08-12"): 2,
+            ("Z001", "2026-08-13"): 99,
+        }
+        today_map = {"Z001": date(2026, 8, 13), "Z002": date(2026, 8, 13), "Z003": date(2026, 8, 13)}
+        res = self.v3.compute_live_fire_persistence(zones, archive_rows, active_counts, today_map)
+
+        self.assertEqual(res["Z001"]["fire_lag_1d"], 1)
+        self.assertEqual(res["Z001"]["fire_count_7d_lag"], 6.0)  # 4 (Aug 10) + 2 (Aug 12), tanpa 99 (Aug 13)
+        self.assertEqual(res["Z001"]["days_since_last_fire"], 1)
+        self.assertEqual(res["Z001"]["neighbor_hotspot_count_7d"], 6.0)  # Z002 (Aug 11)
+
+        self.assertEqual(res["Z002"]["fire_lag_1d"], 0)
+        self.assertEqual(res["Z002"]["days_since_last_fire"], 2)  # Aug 13 - Aug 11
+        self.assertEqual(res["Z003"]["days_since_last_fire"], 30)
+        self.assertEqual(res["Z003"]["neighbor_hotspot_count_7d"], 0.0)
+
+    @unittest.skipUnless(HAS_ML_STACK, "Memerlukan dependensi ML (numpy, pandas, scikit-learn)")
+    def test_stratified_metrics_splits_by_year_and_island(self):
+        import importlib
+
+        train_mod = importlib.import_module("05_train_and_evaluate")
+        df = pd.DataFrame([
+            {"year": 2024, "province_id": "14", "fire": 1},
+            {"year": 2024, "province_id": "14", "fire": 0},
+            {"year": 2025, "province_id": "62", "fire": 1},
+            {"year": 2025, "province_id": "62", "fire": 0},
+        ])
+        probs = np.array([0.8, 0.1, 0.7, 0.2])
+        strat = self.v3.compute_stratified_metrics(df, probs, 0.19, train_mod.compute_classification_metrics)
+        self.assertIn("2024", strat["by_year"])
+        self.assertIn("2025", strat["by_year"])
+        self.assertIn("Sumatera", strat["by_island"])
+        self.assertIn("Kalimantan", strat["by_island"])
+        self.assertEqual(strat["by_island"]["Sumatera"]["pr_auc"], 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

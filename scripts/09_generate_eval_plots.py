@@ -341,9 +341,14 @@ def plot_shap_summary(base_model, val_df: pd.DataFrame, features: list, max_samp
         sample_df = val_df
 
     X_sample = sample_df[features].reset_index(drop=True)
+    shap_target = base_model
+    if hasattr(base_model, "estimators_") and not hasattr(base_model, "booster_") and not hasattr(base_model, "feature_importances_"):
+        # TreeExplainer hanya mendukung model pohon tunggal; pilih sub-estimator GBDT/tree utama dari VotingClassifier
+        shap_target = base_model.estimators_[0]
+        print(f"  [INFO SHAP] Ensemble terdeteksi; menghitung TreeSHAP pada sub-estimator utama ({type(shap_target).__name__}).")
     print(f"  Menghitung TreeSHAP pada {len(X_sample):,} sampel Validation Set 2023...")
 
-    explainer = shap.TreeExplainer(base_model)
+    explainer = shap.TreeExplainer(shap_target)
     sv = _get_positive_shap_values(explainer, X_sample)
 
     mean_abs_shap = np.abs(sv).mean(axis=0)

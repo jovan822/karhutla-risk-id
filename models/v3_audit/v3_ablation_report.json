@@ -1,0 +1,286 @@
+{
+  "baseline_features_v2": [
+    "temp_max_c",
+    "humidity_min_pct",
+    "wind_speed_max_ms",
+    "rain_mm",
+    "vpd_kpa",
+    "rain_7d_mm",
+    "rain_30d_mm",
+    "api_30d_mm",
+    "vpd_7d_mean",
+    "temp_anomaly_7d",
+    "vpd_anomaly_7d",
+    "dry_streak_days",
+    "month_sin",
+    "month_cos",
+    "hist_fire_density",
+    "zone_month_fire_rate_norm",
+    "drought_exposure_norm",
+    "log_area_km2"
+  ],
+  "candidate_groups": {
+    "Grup 1 (Fire Persistence)": [
+      "fire_lag_1d",
+      "fire_count_3d_lag",
+      "fire_count_7d_lag",
+      "days_since_last_fire",
+      "neighbor_hotspot_count_7d"
+    ],
+    "Grup 2 (ENSO/IOD M-1)": [
+      "oni_nino34",
+      "dmi_iod"
+    ]
+  },
+  "ablation_comparison": [
+    {
+      "experiment": "Baseline v2 (Plan B)",
+      "n_features": 18,
+      "calibration": "PlattLogitSigmoid",
+      "threshold": 0.19,
+      "cv_pr_auc_mean": 0.4988,
+      "cv_pr_auc_std": 0.1388,
+      "val_pr_auc": 0.625,
+      "val_f1_5": 0.6144,
+      "test_pr_auc": 0.4069,
+      "test_roc_auc": 0.854,
+      "test_f1": 0.4224,
+      "test_f1_5": 0.4772,
+      "test_precision": 0.3254,
+      "test_recall": 0.602,
+      "test_fpr": 0.111,
+      "test_brier": 0.0601
+    },
+    {
+      "experiment": "v2 + Grup 1 (Fire Persistence)",
+      "n_features": 23,
+      "calibration": "PlattLogitSigmoid",
+      "threshold": 0.19,
+      "cv_pr_auc_mean": 0.5958,
+      "cv_pr_auc_std": 0.132,
+      "val_pr_auc": 0.6925,
+      "val_f1_5": 0.6563,
+      "test_pr_auc": 0.4912,
+      "test_roc_auc": 0.8802,
+      "test_f1": 0.4758,
+      "test_f1_5": 0.524,
+      "test_precision": 0.3838,
+      "test_recall": 0.6256,
+      "test_fpr": 0.0893,
+      "test_brier": 0.055
+    },
+    {
+      "experiment": "v2 + Grup 2 (ENSO/IOD M-1)",
+      "n_features": 20,
+      "calibration": "PlattLogitSigmoid",
+      "threshold": 0.19,
+      "cv_pr_auc_mean": 0.4903,
+      "cv_pr_auc_std": 0.1283,
+      "val_pr_auc": 0.628,
+      "val_f1_5": 0.6193,
+      "test_pr_auc": 0.4098,
+      "test_roc_auc": 0.8516,
+      "test_f1": 0.4158,
+      "test_f1_5": 0.4742,
+      "test_precision": 0.3149,
+      "test_recall": 0.6116,
+      "test_fpr": 0.1183,
+      "test_brier": 0.0604
+    },
+    {
+      "experiment": "v2 + Grup 1 + Grup 2",
+      "n_features": 25,
+      "calibration": "PlattLogitSigmoid",
+      "threshold": 0.19,
+      "cv_pr_auc_mean": 0.5923,
+      "cv_pr_auc_std": 0.1315,
+      "val_pr_auc": 0.6908,
+      "val_f1_5": 0.6563,
+      "test_pr_auc": 0.4915,
+      "test_roc_auc": 0.8797,
+      "test_f1": 0.4692,
+      "test_f1_5": 0.5237,
+      "test_precision": 0.3693,
+      "test_recall": 0.6432,
+      "test_fpr": 0.0977,
+      "test_brier": 0.0551
+    },
+    {
+      "experiment": "v2 + Pruned KEEP (4 fitur)",
+      "n_features": 22,
+      "calibration": "PlattLogitSigmoid",
+      "threshold": 0.19,
+      "cv_pr_auc_mean": 0.5912,
+      "cv_pr_auc_std": 0.1312,
+      "val_pr_auc": 0.691,
+      "val_f1_5": 0.6561,
+      "test_pr_auc": 0.4886,
+      "test_roc_auc": 0.8785,
+      "test_f1": 0.4693,
+      "test_f1_5": 0.5209,
+      "test_precision": 0.3733,
+      "test_recall": 0.632,
+      "test_fpr": 0.0944,
+      "test_brier": 0.0553
+    }
+  ],
+  "collinear_pairs_gt_085": [
+    {
+      "feature_a": "humidity_min_pct",
+      "feature_b": "vpd_kpa",
+      "pearson": -0.9468,
+      "spearman": -0.9405
+    },
+    {
+      "feature_a": "vpd_kpa",
+      "feature_b": "vpd_7d_mean",
+      "pearson": 0.8809,
+      "spearman": 0.7582
+    },
+    {
+      "feature_a": "rain_7d_mm",
+      "feature_b": "api_30d_mm",
+      "pearson": 0.8774,
+      "spearman": 0.8773
+    },
+    {
+      "feature_a": "rain_30d_mm",
+      "feature_b": "api_30d_mm",
+      "pearson": 0.9242,
+      "spearman": 0.9314
+    },
+    {
+      "feature_a": "temp_anomaly_7d",
+      "feature_b": "vpd_anomaly_7d",
+      "pearson": 0.8997,
+      "spearman": 0.8851
+    },
+    {
+      "feature_a": "zone_month_fire_rate_norm",
+      "feature_b": "drought_exposure_norm",
+      "pearson": 0.9062,
+      "spearman": 0.9823
+    },
+    {
+      "feature_a": "fire_count_3d_lag",
+      "feature_b": "fire_count_7d_lag",
+      "pearson": 0.9314,
+      "spearman": 0.8093
+    },
+    {
+      "feature_a": "fire_count_7d_lag",
+      "feature_b": "days_since_last_fire",
+      "pearson": -0.1186,
+      "spearman": -0.8532
+    }
+  ],
+  "gate_decisions": [
+    {
+      "feature": "fire_lag_1d",
+      "val_drop_pr_auc": 0.008417,
+      "val_drop_std": 0.000577,
+      "shap_spearman": 0.6171,
+      "expected_sign": 1,
+      "pass_perm": true,
+      "pass_physics": true,
+      "decision": "KEEP",
+      "reason": "Lolos semua gerbang bukti"
+    },
+    {
+      "feature": "fire_count_3d_lag",
+      "val_drop_pr_auc": 0.007205,
+      "val_drop_std": 0.001356,
+      "shap_spearman": 0.7726,
+      "expected_sign": 1,
+      "pass_perm": true,
+      "pass_physics": true,
+      "decision": "DROP",
+      "reason": "Kolinear |r|=0.93 > 0.85 dengan fire_count_7d_lag (drop_pr_auc lebih rendah)"
+    },
+    {
+      "feature": "fire_count_7d_lag",
+      "val_drop_pr_auc": 0.05613,
+      "val_drop_std": 0.002941,
+      "shap_spearman": 0.8655,
+      "expected_sign": 1,
+      "pass_perm": true,
+      "pass_physics": true,
+      "decision": "KEEP",
+      "reason": "Lolos semua gerbang bukti"
+    },
+    {
+      "feature": "days_since_last_fire",
+      "val_drop_pr_auc": 0.010634,
+      "val_drop_std": 0.000574,
+      "shap_spearman": -0.9643,
+      "expected_sign": -1,
+      "pass_perm": true,
+      "pass_physics": true,
+      "decision": "DROP",
+      "reason": "Kolinear |r|=0.85 > 0.85 dengan fire_count_7d_lag (drop_pr_auc lebih rendah)"
+    },
+    {
+      "feature": "neighbor_hotspot_count_7d",
+      "val_drop_pr_auc": 0.000927,
+      "val_drop_std": 0.00015,
+      "shap_spearman": 0.852,
+      "expected_sign": 1,
+      "pass_perm": true,
+      "pass_physics": true,
+      "decision": "KEEP",
+      "reason": "Lolos semua gerbang bukti"
+    },
+    {
+      "feature": "oni_nino34",
+      "val_drop_pr_auc": 0.001449,
+      "val_drop_std": 0.000521,
+      "shap_spearman": 0.9319,
+      "expected_sign": 1,
+      "pass_perm": true,
+      "pass_physics": true,
+      "decision": "KEEP",
+      "reason": "Lolos semua gerbang bukti"
+    },
+    {
+      "feature": "dmi_iod",
+      "val_drop_pr_auc": -0.000445,
+      "val_drop_std": 0.00022,
+      "shap_spearman": 0.0067,
+      "expected_sign": 1,
+      "pass_perm": false,
+      "pass_physics": true,
+      "decision": "DROP",
+      "reason": "PermImp Val lemah (-0.00044 \u00b1 0.00022)"
+    }
+  ],
+  "recommended_v3_new_features": [
+    "fire_lag_1d",
+    "fire_count_7d_lag",
+    "neighbor_hotspot_count_7d",
+    "oni_nino34"
+  ],
+  "recommended_v3_full_features": [
+    "temp_max_c",
+    "humidity_min_pct",
+    "wind_speed_max_ms",
+    "rain_mm",
+    "vpd_kpa",
+    "rain_7d_mm",
+    "rain_30d_mm",
+    "api_30d_mm",
+    "vpd_7d_mean",
+    "temp_anomaly_7d",
+    "vpd_anomaly_7d",
+    "dry_streak_days",
+    "month_sin",
+    "month_cos",
+    "hist_fire_density",
+    "zone_month_fire_rate_norm",
+    "drought_exposure_norm",
+    "log_area_km2",
+    "fire_lag_1d",
+    "fire_count_7d_lag",
+    "neighbor_hotspot_count_7d",
+    "oni_nino34"
+  ]
+}

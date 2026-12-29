@@ -1,0 +1,9 @@
+feature_a,feature_b,pearson,spearman
+humidity_min_pct,vpd_kpa,-0.9468,-0.9405
+vpd_kpa,vpd_7d_mean,0.8809,0.7582
+rain_7d_mm,api_30d_mm,0.8774,0.8773
+rain_30d_mm,api_30d_mm,0.9242,0.9314
+temp_anomaly_7d,vpd_anomaly_7d,0.8997,0.8851
+zone_month_fire_rate_norm,drought_exposure_norm,0.9062,0.9823
+fire_count_3d_lag,fire_count_7d_lag,0.9314,0.8093
+fire_count_7d_lag,days_since_last_fire,-0.1186,-0.8532
