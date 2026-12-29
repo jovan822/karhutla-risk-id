@@ -104,6 +104,11 @@ class TestNRTExclusionRules(unittest.TestCase):
             {"latitude": -6.0210, "longitude": 105.9630, "acq_date": "2026-08-01", "acq_time": 600, "confidence": "n"},
             # Smelter IMIP Morowali (harus dibuang)
             {"latitude": -2.8300, "longitude": 122.1560, "acq_date": "2026-08-01", "acq_time": 600, "confidence": "h"},
+            # Smelter Sorowako & Industri Karawang dari detected_static_heat_cells (harus dibuang)
+            {"latitude": -2.0105, "longitude": 121.4305, "acq_date": "2026-08-01", "acq_time": 600, "confidence": "h"},
+            {"latitude": -6.2105, "longitude": 107.3305, "acq_date": "2026-08-01", "acq_time": 600, "confidence": "n"},
+            # Kandidat Jambi berstatus enabled=False (harus tetap dipertahankan sampai diverifikasi)
+            {"latitude": -1.5700, "longitude": 103.6900, "acq_date": "2026-08-01", "acq_time": 600, "confidence": "n"},
             # Gambut Tulung Selapan OKI (harus dipertahankan)
             {"latitude": -3.0604, "longitude": 105.6982, "acq_date": "2026-08-01", "acq_time": 600, "confidence": "h"},
             # Gambut Sebangau Kuala Kalteng (harus dipertahankan)
@@ -112,8 +117,8 @@ class TestNRTExclusionRules(unittest.TestCase):
 
         clean_df, audit = self.rules.filter_nrt_static_hotspots(sample)
         self.assertTrue(audit["filter_enabled"])
-        self.assertEqual(audit["excluded_by_static_site"], 3)
-        self.assertEqual(len(clean_df), 2)
+        self.assertEqual(audit["excluded_by_static_site"], 5)
+        self.assertEqual(len(clean_df), 3)
 
     def test_env_flag_disables_static_exclusion_reversibly(self):
         sample = pd.DataFrame([

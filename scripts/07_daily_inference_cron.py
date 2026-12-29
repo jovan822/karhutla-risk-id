@@ -641,7 +641,7 @@ def main():
     base_model = artifact["base_model"]
     calibrator = artifact["calibrator"]
     feature_cols = artifact["features"]
-    decision_threshold = float(artifact.get("threshold", 0.18))
+    decision_threshold = float(artifact.get("threshold", 0.19))
     print(
         f"Model aktif: {artifact.get('model_name')} [{artifact.get('scenario')}] | "
         f"Threshold: {decision_threshold} | "

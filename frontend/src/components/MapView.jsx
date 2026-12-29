@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import {
+  DEFAULT_DECISION_THRESHOLD,
   escapeHtml,
   formatPercent,
   getRiskStyle,
@@ -33,7 +34,7 @@ export default function MapView({
   zones,
   predictions,
   activeHotspots,
-  activeThreshold = 0.22,
+  activeThreshold = DEFAULT_DECISION_THRESHOLD,
   horizon,
   showHeatmap,
   showHotspots,

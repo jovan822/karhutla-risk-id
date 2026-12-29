@@ -22,7 +22,7 @@ import pandas as pd
 
 EARTH_RADIUS_KM = 6371.0088
 
-# Daftar koordinat pusat anomali termal persisten non-vegetasi di Indonesia (26 lokasi terverifikasi).
+# Daftar koordinat pusat anomali termal persisten non-vegetasi di Indonesia (28 aktif + 3 kandidat).
 # Radius dibuat ketat (3.0 - 4.5 km) tepat pada kawah aktif / kompleks tungku & flare
 # agar tidak memotong kebakaran vegetasi/gambut di luar area fasilitas.
 STATIC_HEAT_EXCLUSION_SITES = [
@@ -313,6 +313,62 @@ STATIC_HEAT_EXCLUSION_SITES = [
         "radius_km": 3.0,
         "enabled": True,
         "notes": "Flare fasilitas LNG Teluk Bintuni.",
+    },
+    {
+        "site_id": "IND_VALE_SOROWAKO",
+        "name": "Smelter Nikel Sorowako / Vale Indonesia (Luwu Timur)",
+        "category": "industrial",
+        "province": "Sulawesi Selatan",
+        "lat": -2.0100,
+        "lon": 121.4300,
+        "radius_km": 3.5,
+        "enabled": True,
+        "notes": "Terdeteksi lintas 12/12 bulan (5 tahun) oleh detected_static_heat_cells.csv.",
+    },
+    {
+        "site_id": "IND_KARAWANG_CORRIDOR",
+        "name": "Kawasan Industri Berat Karawang",
+        "category": "industrial",
+        "province": "Jawa Barat",
+        "lat": -6.2100,
+        "lon": 107.3300,
+        "radius_km": 3.0,
+        "enabled": True,
+        "notes": "Terdeteksi lintas 12/12 bulan oleh detected_static_heat_cells.csv.",
+    },
+    # --- C. KANDIDAT PERLU VERIFIKASI CITRA SATELIT (NONAKTIF DEFAULT AGAR GAMBUT AMAN) ---
+    {
+        "site_id": "CAND_JAMBI_MUARO_1",
+        "name": "Kandidat Anomali Statis Jambi 1 (Perlu Verifikasi)",
+        "category": "industrial",
+        "province": "Jambi",
+        "lat": -1.5700,
+        "lon": 103.6900,
+        "radius_km": 2.5,
+        "enabled": False,
+        "notes": "Dari detected_static_heat_cells.csv; nonaktif sampai dipastikan bukan gambut.",
+    },
+    {
+        "site_id": "CAND_JAMBI_MUARO_2",
+        "name": "Kandidat Anomali Statis Jambi 2 (Perlu Verifikasi)",
+        "category": "industrial",
+        "province": "Jambi",
+        "lat": -1.4900,
+        "lon": 103.5100,
+        "radius_km": 2.5,
+        "enabled": False,
+        "notes": "Dari detected_static_heat_cells.csv; nonaktif sampai dipastikan bukan gambut.",
+    },
+    {
+        "site_id": "CAND_JAMBI_TANJAB_3",
+        "name": "Kandidat Anomali Statis Jambi 3 (Perlu Verifikasi)",
+        "category": "industrial",
+        "province": "Jambi",
+        "lat": -1.0500,
+        "lon": 103.2700,
+        "radius_km": 2.5,
+        "enabled": False,
+        "notes": "Dari detected_static_heat_cells.csv; nonaktif sampai dipastikan bukan gambut.",
     },
 ]
 

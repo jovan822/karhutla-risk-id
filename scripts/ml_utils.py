@@ -268,7 +268,7 @@ def fetch_open_meteo_past_weather(
     return buffer_rows
 
 
-def classify_risk(prob: float, threshold: float = 0.22) -> str:
+def classify_risk(prob: float, threshold: float = 0.19) -> str:
     """
     Klasifikasi kategori risiko dinamis mengikuti decision_threshold (F1.5) model pemenang:
     - Rendah : < threshold

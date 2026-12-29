@@ -2,7 +2,7 @@ name: CI — Python Pipeline & Frontend Checks
 
 on:
   push:
-    branches: ["main", "fix/*", "feat/*"]
+    branches: ["main", "fix/*", "feat/*", "chore/*"]
   pull_request:
     branches: ["main"]
 

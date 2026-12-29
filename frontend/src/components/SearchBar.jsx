@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { MapPin, Search, X } from 'lucide-react'
-import { formatPercent, getRiskStyle } from '../utils/riskHelpers'
+import { DEFAULT_DECISION_THRESHOLD, formatPercent, getRiskStyle } from '../utils/riskHelpers'
 
 export default function SearchBar({
   provinceSummaries,
   zones,
   predictions,
   horizon,
-  activeThreshold = 0.22,
+  activeThreshold = DEFAULT_DECISION_THRESHOLD,
   onSelectProvince,
   onSelectZone,
 }) {

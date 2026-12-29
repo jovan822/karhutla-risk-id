@@ -21,7 +21,7 @@ flowchart LR
 ### Sumber Data Utama
 1. **Prakiraan Cuaca H+0..H+2:** API Publik BMKG (`/publik/prakiraan-cuaca?adm4=...`) dengan konversi angin 10 m ke 2 m (FAO-56) dan perhitungan *Vapor Pressure Deficit* (VPD Magnus-Tetens).
 2. **Histori Cuaca Aktual 30 Hari:** Open-Meteo (*daily backfill* `H-5..H-1` per zona waktu WIB/WITA/WIT) untuk menjaga akurasi fitur memori kekeringan gambut (`rain_7d_mm`, `rain_30d_mm`, `api_30d_mm`, `dry_streak_days`).
-3. **Titik Panas Aktif 24 Jam:** NASA FIRMS `VIIRS_SNPP_NRT` (*confidence nominal/high*) dengan filter eksklusi sumber panas statis non-karhutla (26 kawah gunung api aktif, kilang migas, pabrik baja, LNG, dan smelter nikel di `scripts/nrt_exclusion_rules.py`).
+3. **Titik Panas Aktif 24 Jam:** NASA FIRMS `VIIRS_SNPP_NRT` (*confidence nominal/high*) dengan filter eksklusi sumber panas statis non-karhutla (28 lokasi aktif kawah gunung api, kilang migas, pabrik baja, LNG, dan smelter nikel di `scripts/nrt_exclusion_rules.py`).
 4. **Data Pelatihan Historis (2013–2025):** NASA FIRMS VIIRS S-NPP Indonesia, NASA POWER Agroclimatology (`T2M_MAX`, `T2MDEW`, `WS2M_MAX`, `PRECTOTCORR`), poligon GADM 4.1, dan kode wilayah Kemendagri.
 
 ---
@@ -29,12 +29,11 @@ flowchart LR
 ## Metodologi Machine Learning & Evaluasi
 
 - **Time-Based Split (Bebas Kebocoran Temporal):**
-  - **Train:** `2013–2022` (5-Fold *Unique-Date TimeSeriesSplit* + `FoldSpatialFeaturesTransformer` bebas *data leakage*)
-  - **Validation:** `2023` (El Niño kuat)
-  - **Blind Test:** `2024–2025` (106.726 baris *imbalanced* alami `8,27%` hari api)
-- **Model Pemenang Aktif (Baseline v1):** `LightGBM [Plan B]` dengan kalibrasi `PlattLogitSigmoid` dan *decision threshold* F1.5 = `0.18`:
-  - **Accuracy:** `85,19%` | **Recall:** `63,26%` | **Precision:** `30,78%` | **F1.5:** `0.4775` | **ROC-AUC:** `0.8536` | **PR-AUC:** `0.4135` | **Brier Score:** `0.0618`
-- **Pipeline v2 (Siap Retrain):** Normalisasi kerawanan musiman terhadap luas referensi `500 km²` (proses Poisson), indeks peluruhan hujan gambut `api_30d_mm`, anomali suhu/VPD 7 hari, kalibrasi multi-rezim `2018–2023`, *feature importance* berbasis **Information Gain (%)**, serta seleksi penuh 148 zona bersih bebas gunung api/industri.
+  - **Train:** `2013–2022` (5-Fold *Unique-Date TimeSeriesSplit* + `FoldSpatialFeaturesTransformer` terstandar luas bebas *data leakage*)
+  - **Validation:** `2023` (El Niño kuat) + kalibrasi multi-rezim `2018–2023`
+  - **Blind Test:** `2024–2025` (`108.188` baris pada `148` zona bersih, *imbalanced* alami `8,17%` hari api)
+- **Model Pemenang Aktif (Model v2):** `LightGBM [Plan B — Area-Normalized Spatial & Seasonality]` dengan kalibrasi `PlattLogitSigmoid`, *feature importance* berbasis **Information Gain (%)**, dan *decision threshold* F1.5 = `0.19`:
+  - **Accuracy:** `86,56%` | **Precision:** `0,3254` | **Recall:** `0,6020` | **F1:** `0,4224` | **F1.5:** `0,4772` | **ROC-AUC:** `0,8540` | **PR-AUC:** `0,4069` | **Brier Score:** `0,0601` | **FPR:** `11,10%`
 
 ---
 
