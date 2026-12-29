@@ -285,5 +285,104 @@ class TestLiveOps(unittest.TestCase):
         self.assertEqual(calls[1][1]["chat_id"], "-100999")
 
 
+class TestV3Features(unittest.TestCase):
+    def setUp(self):
+        import v3_features
+
+        self.v3 = v3_features
+
+    def test_parse_psl_monthly_table_handles_missing_sentinels(self):
+        sample_txt = (
+            "1950 2025\n"
+            "2023  -0.70 -0.40 -0.10  0.20  0.50  0.80  1.10  1.30  1.60  1.80  1.90  2.00\n"
+            "2024   1.80  1.50 -99.90 -99.90 -99.90 -99.90 -99.90 -99.90 -99.90 -99.90 -99.90 -99.90\n"
+            "-99.90\n"
+        )
+        parsed = self.v3.parse_psl_monthly_table(sample_txt)
+        self.assertEqual(parsed[(2023, 1)], -0.70)
+        self.assertEqual(parsed[(2023, 12)], 2.00)
+        self.assertEqual(parsed[(2024, 2)], 1.50)
+        self.assertNotIn((2024, 3), parsed)
+
+    def test_evaluate_feature_gates_enforces_perm_physics_and_collinearity(self):
+        cands = ["fire_lag_1d", "fire_count_3d_lag", "fire_count_7d_lag", "days_since_last_fire", "oni_nino34"]
+        perm_stats = {
+            "fire_lag_1d": {"val_drop_pr_auc": 0.030, "val_drop_std": 0.002},
+            "fire_count_3d_lag": {"val_drop_pr_auc": 0.012, "val_drop_std": 0.002},
+            "fire_count_7d_lag": {"val_drop_pr_auc": 0.020, "val_drop_std": 0.002},
+            "days_since_last_fire": {"val_drop_pr_auc": 0.015, "val_drop_std": 0.002},
+            "oni_nino34": {"val_drop_pr_auc": 0.001, "val_drop_std": 0.003},  # <= std -> DROP
+        }
+        shap_corr = {
+            "fire_lag_1d": 0.85,
+            "fire_count_3d_lag": 0.70,
+            "fire_count_7d_lag": 0.75,
+            "days_since_last_fire": 0.40,  # diharapkan negatif (-1) -> terbalik -> DROP
+            "oni_nino34": 0.20,
+        }
+        collinear = [
+            {"feature_a": "fire_count_3d_lag", "feature_b": "fire_count_7d_lag", "pearson": 0.91, "spearman": 0.93}
+        ]
+        decisions = {
+            d["feature"]: d
+            for d in self.v3.evaluate_feature_gates(cands, perm_stats, shap_corr, collinear)
+        }
+        self.assertEqual(decisions["fire_lag_1d"]["decision"], "KEEP")
+        self.assertEqual(decisions["fire_count_7d_lag"]["decision"], "KEEP")
+        self.assertEqual(decisions["fire_count_3d_lag"]["decision"], "DROP")  # kalah kolinearitas dr 7d
+        self.assertEqual(decisions["days_since_last_fire"]["decision"], "DROP")  # arah SHAP terbalik
+        self.assertEqual(decisions["oni_nino34"]["decision"], "DROP")  # perm <= std
+
+    @unittest.skipUnless(HAS_ML_STACK, "Memerlukan dependensi ML (numpy, pandas)")
+    def test_group1_persistence_and_group2_climate_have_zero_temporal_leakage(self):
+        # Dua zona berjarak ~22 km (< 75 km) dan satu zona jauh (~1000 km)
+        zones_df = pd.DataFrame([
+            {"zone_id": "Z001", "lat": -2.0, "lon": 113.0},
+            {"zone_id": "Z002", "lat": -2.2, "lon": 113.0},
+            {"zone_id": "Z003", "lat": -2.0, "lon": 122.0},
+        ])
+        dates = pd.date_range("2024-01-01", periods=5, freq="D")
+        rows = []
+        for d in dates:
+            for z in ("Z001", "Z002", "Z003"):
+                rows.append({"zone_id": z, "date": d, "fire": 0, "daily_hotspot_count": 0})
+        df = pd.DataFrame(rows)
+        # Api di Z001 pada hari ke-2 (2024-01-02 = 3 hotspot) & di Z002 pada hari ke-3 (2024-01-03 = 5 hotspot)
+        df.loc[(df["zone_id"] == "Z001") & (df["date"] == "2024-01-02"), ["fire", "daily_hotspot_count"]] = [1, 3]
+        df.loc[(df["zone_id"] == "Z002") & (df["date"] == "2024-01-03"), ["fire", "daily_hotspot_count"]] = [1, 5]
+
+        res = self.v3.build_fire_persistence_features(df, zones_df, neighbor_radius_km=75.0)
+        z1_d2 = res[(res["zone_id"] == "Z001") & (res["date"] == "2024-01-02")].iloc[0]
+        z1_d3 = res[(res["zone_id"] == "Z001") & (res["date"] == "2024-01-03")].iloc[0]
+        z1_d4 = res[(res["zone_id"] == "Z001") & (res["date"] == "2024-01-04")].iloc[0]
+        z3_d4 = res[(res["zone_id"] == "Z003") & (res["date"] == "2024-01-04")].iloc[0]
+
+        # Pada hari ke-2 (saat Z001 terbakar), fitur lag HARUS 0 (tidak boleh bocor dari hari berjalan!)
+        self.assertEqual(int(z1_d2["fire_lag_1d"]), 0)
+        self.assertEqual(float(z1_d2["fire_count_3d_lag"]), 0.0)
+        self.assertEqual(int(z1_d2["days_since_last_fire"]), 30)
+
+        # Pada hari ke-3, Z001 melihat api kemarinnya (lag=1, days_since=1), belum melihat api Z002 hari ke-3
+        self.assertEqual(int(z1_d3["fire_lag_1d"]), 1)
+        self.assertEqual(float(z1_d3["fire_count_3d_lag"]), 3.0)
+        self.assertEqual(int(z1_d3["days_since_last_fire"]), 1)
+        self.assertEqual(float(z1_d3["neighbor_hotspot_count_7d"]), 0.0)
+
+        # Pada hari ke-4, Z001 melihat 5 hotspot tetangga Z002 dari hari ke-3; Z003 (jauh) tetap 0
+        self.assertEqual(int(z1_d4["fire_lag_1d"]), 0)
+        self.assertEqual(int(z1_d4["days_since_last_fire"]), 2)
+        self.assertEqual(float(z1_d4["neighbor_hotspot_count_7d"]), 5.0)
+        self.assertEqual(float(z3_d4["neighbor_hotspot_count_7d"]), 0.0)
+
+        # Uji Grup 2: Januari 2024 wajib menempelkan nilai Desember 2023 (M-1), bukan Januari 2024
+        clim_df = pd.DataFrame([
+            {"year": 2023, "month": 12, "oni_nino34": 2.0, "dmi_iod": 0.9},
+            {"year": 2024, "month": 1, "oni_nino34": 1.5, "dmi_iod": 0.4},
+        ])
+        with_clim = self.v3.attach_lagged_climate_indices(res, clim_df)
+        self.assertAlmostEqual(float(with_clim["oni_nino34"].iloc[0]), 2.0, places=5)
+        self.assertAlmostEqual(float(with_clim["dmi_iod"].iloc[0]), 0.9, places=5)
+
+
 if __name__ == "__main__":
     unittest.main()
