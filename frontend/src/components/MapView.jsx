@@ -6,6 +6,7 @@ import {
   formatPercent,
   getRiskStyle,
   getRiskThresholds,
+  matchesRiskFilter,
   normalizeProvId,
 } from '../utils/riskHelpers'
 
@@ -36,6 +37,7 @@ export default function MapView({
   activeHotspots,
   activeThreshold = DEFAULT_DECISION_THRESHOLD,
   horizon,
+  riskFilter = 'all',
   showHeatmap,
   showHotspots,
   basemap,
@@ -76,6 +78,17 @@ export default function MapView({
       const isUrban = Boolean(summary?.is_urban_masked || feature.properties.is_urban_masked)
       const st = getRiskStyle(summary?.maxProb ?? null, isUrban, activeThreshold)
       const isSelected = selectedProvinceId === pid
+      const isMatch = matchesRiskFilter(summary?.maxProb ?? null, riskFilter, isUrban, activeThreshold)
+
+      if (!isMatch && !isSelected) {
+        return {
+          fillColor: st.fill,
+          fillOpacity: isZoomedIn ? 0.05 : 0.1,
+          color: '#334155',
+          weight: 0.75,
+          dashArray: isUrban ? '4 4' : null,
+        }
+      }
 
       return {
         fillColor: st.fill,
@@ -85,7 +98,7 @@ export default function MapView({
         dashArray: isUrban ? '4 4' : null,
       }
     },
-    [provinceSummaries, activeThreshold, selectedProvinceId, isZoomedIn]
+    [provinceSummaries, activeThreshold, selectedProvinceId, isZoomedIn, riskFilter]
   )
 
   // 1. Inisialisasi peta Leaflet & muat plugin leaflet.heat secara aman di Vite
@@ -303,7 +316,7 @@ export default function MapView({
     zonePolyLayerRef.current = polyLayer
   }, [zonesGeo, zones, predictions, activeThreshold, horizon, isZoomedIn, onSelectZone])
 
-  // 4b. Sorot kecamatan terpilih secara instan via setStyle() tanpa rebuild 148 poligon & label
+  // 4b. Sorot kecamatan terpilih & terapkan filter kategori via setStyle() tanpa rebuild 148 poligon
   useEffect(() => {
     if (!zonePolyLayerRef.current) return
     const predByZone = new Map()
@@ -316,6 +329,15 @@ export default function MapView({
       const pred = predByZone.get(zid)
       const st = getRiskStyle(pred?.prob_calibrated ?? null, false, activeThreshold)
       const isPicked = selectedZone?.zone_id === zid
+      const isMatch = matchesRiskFilter(pred?.prob_calibrated ?? null, riskFilter, false, activeThreshold)
+      if (!isMatch && !isPicked) {
+        return {
+          fillColor: st.fill,
+          fillOpacity: 0.1,
+          color: '#1e293b',
+          weight: 0.8,
+        }
+      }
       return {
         fillColor: st.fill,
         fillOpacity: isPicked ? 0.82 : 0.62,
@@ -323,7 +345,7 @@ export default function MapView({
         weight: isPicked ? 2.5 : 1.2,
       }
     })
-  }, [selectedZone, predictions, horizon, activeThreshold, isZoomedIn, zonesGeo])
+  }, [selectedZone, predictions, horizon, activeThreshold, isZoomedIn, zonesGeo, riskFilter])
 
   // 5. Layer Heatmap (leaflet.heat) dengan skala gradien selaras threshold dinamis
   useEffect(() => {
@@ -346,6 +368,7 @@ export default function MapView({
     for (const z of zones) {
       const pred = predByZone.get(z.zone_id)
       if (!pred) continue
+      if (!matchesRiskFilter(pred.prob_calibrated, riskFilter, false, activeThreshold)) continue
       const intensity = Math.max(0.12, Number(pred.prob_calibrated))
       heatPoints.push([Number(z.lat), Number(z.lon), intensity])
     }
@@ -370,7 +393,7 @@ export default function MapView({
         },
       }).addTo(map)
     }
-  }, [showHeatmap, heatReady, zones, predictions, activeThreshold, horizon])
+  }, [showHeatmap, heatReady, zones, predictions, activeThreshold, horizon, riskFilter])
 
   // 6. Layer Titik Panas Aktif 24 Jam NASA FIRMS (null-safe untuk zone_id = null)
   useEffect(() => {

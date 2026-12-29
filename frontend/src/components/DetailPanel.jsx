@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import {
   DEFAULT_DECISION_THRESHOLD,
+  computeHorizonTrend,
   computeHotspotUnionArea,
   formatDateId,
   formatPercent,
@@ -194,47 +195,116 @@ export default function DetailPanel({
         </div>
 
         {/* Tren Prakiraan 3 Hari (H+0 s.d. H+2) */}
-        {!isUrban && activeZoneObj && (
-          <div>
-            <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
-              <Calendar className="h-3.5 w-3.5" />
-              <span>
-                Prakiraan 3 Hari {isZoneView ? '' : `(Kec. ${activeZoneObj.kecamatan_name})`}
-              </span>
-            </div>
-            <div className="grid grid-cols-3 gap-2">
-              {zoneHorizons.map(({ horizon: h, data }) => {
-                const st = getRiskStyle(data?.prob_calibrated ?? null, false, activeThreshold)
-                const isSelected = Number(horizon) === h
-                return (
-                  <button
-                    key={h}
-                    type="button"
-                    onClick={() => onSelectHorizon(h)}
-                    className={`rounded-xl border p-2.5 text-left transition ${
-                      isSelected
-                        ? 'border-orange-500 bg-orange-500/10'
-                        : 'border-slate-800 bg-slate-900/70 hover:border-slate-700'
-                    }`}
+        {!isUrban && activeZoneObj && (() => {
+          const trend = computeHorizonTrend(zoneHorizons)
+          const trendBadgeClass =
+            trend?.direction === 'up'
+              ? 'border-red-500/40 bg-red-500/15 text-red-300'
+              : trend?.direction === 'down'
+                ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                : 'border-slate-700 bg-slate-800/80 text-slate-300'
+          const trendText = trend
+            ? trend.direction === 'up'
+              ? `Naik +${trend.deltaPp} pp`
+              : trend.direction === 'down'
+                ? `Turun ${trend.deltaPp} pp`
+                : 'Stabil'
+            : null
+          const toX = (h) => 12 + (h / 2) * 96
+          const toY = (prob) => 22 - Math.min(1, Math.max(0, prob)) * 18
+          const threshY = toY(activeThreshold)
+
+          return (
+            <div>
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  <Calendar className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate">
+                    Prakiraan 3 Hari {isZoneView ? '' : `(Kec. ${activeZoneObj.kecamatan_name})`}
+                  </span>
+                </div>
+                {trendText && (
+                  <span
+                    className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${trendBadgeClass}`}
+                    title={`Perubahan probabilitas H+${trend.first.horizon} ke H+${trend.last.horizon}`}
                   >
-                    <div className="text-[11px] font-medium text-slate-400">
-                      {h === 0 ? 'Hari Ini' : h === 1 ? 'Besok' : 'Lusa'} (H+{h})
-                    </div>
-                    <div className="mt-1 text-base font-bold text-white">
-                      {data ? formatPercent(data.prob_calibrated, 0) : '—'}
-                    </div>
-                    <div className="mt-1 flex items-center gap-1.5">
-                      <span className={`h-2 w-2 rounded-full ${st.dot}`} />
-                      <span className="truncate text-[10px] text-slate-300">
-                        {data ? st.label : 'Belum ada'}
-                      </span>
-                    </div>
-                  </button>
-                )
-              })}
+                    {trendText}
+                  </span>
+                )}
+              </div>
+
+              {trend && (
+                <div className="mb-2 rounded-xl border border-slate-800/90 bg-slate-900/60 px-2.5 py-1.5">
+                  <svg viewBox="0 0 120 26" className="h-7 w-full" aria-hidden="true">
+                    <line
+                      x1="6"
+                      y1={threshY}
+                      x2="114"
+                      y2={threshY}
+                      stroke="#475569"
+                      strokeWidth="0.8"
+                      strokeDasharray="2.5 2.5"
+                    />
+                    <polyline
+                      fill="none"
+                      stroke="#f97316"
+                      strokeWidth="1.8"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      points={trend.points.map((p) => `${toX(p.horizon)},${toY(p.prob)}`).join(' ')}
+                    />
+                    {trend.points.map((p) => {
+                      const ptStyle = getRiskStyle(p.prob, false, activeThreshold)
+                      return (
+                        <circle
+                          key={p.horizon}
+                          cx={toX(p.horizon)}
+                          cy={toY(p.prob)}
+                          r={Number(horizon) === p.horizon ? 3.2 : 2.3}
+                          fill={ptStyle.fill}
+                          stroke="#0f172a"
+                          strokeWidth="1"
+                        />
+                      )
+                    })}
+                  </svg>
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2">
+                {zoneHorizons.map(({ horizon: h, data }) => {
+                  const st = getRiskStyle(data?.prob_calibrated ?? null, false, activeThreshold)
+                  const isSelected = Number(horizon) === h
+                  return (
+                    <button
+                      key={h}
+                      type="button"
+                      onClick={() => onSelectHorizon(h)}
+                      className={`rounded-xl border p-2.5 text-left transition ${
+                        isSelected
+                          ? 'border-orange-500 bg-orange-500/10'
+                          : 'border-slate-800 bg-slate-900/70 hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="text-[11px] font-medium text-slate-400">
+                        {h === 0 ? 'Hari Ini' : h === 1 ? 'Besok' : 'Lusa'} (H+{h})
+                      </div>
+                      <div className="mt-1 text-base font-bold text-white">
+                        {data ? formatPercent(data.prob_calibrated, 0) : '—'}
+                      </div>
+                      <div className="mt-1 flex items-center gap-1.5">
+                        <span className={`h-2 w-2 rounded-full ${st.dot}`} />
+                        <span className="truncate text-[10px] text-slate-300">
+                          {data ? st.label : 'Belum ada'}
+                        </span>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
             </div>
-          </div>
-        )}
+          )
+        })()}
 
         {/* Parameter Cuaca & Memori Kekeringan BMKG */}
         {!isUrban && currentPred && (

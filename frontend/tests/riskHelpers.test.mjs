@@ -3,14 +3,17 @@ import assert from 'node:assert/strict'
 import {
   DEFAULT_DECISION_THRESHOLD,
   FEATURE_LABELS,
+  RISK_FILTER_OPTIONS,
   SPATIAL_PLAN_B_FEATURES,
   buildProvinceSummaries,
   buildViewSearch,
   classifyRisk,
+  computeHorizonTrend,
   computeHotspotUnionArea,
   escapeHtml,
   getRiskStyle,
   getRiskThresholds,
+  matchesRiskFilter,
   normalizeProvId,
   parseViewParams,
 } from '../src/utils/riskHelpers.js'
@@ -123,4 +126,56 @@ test('parseViewParams & buildViewSearch validate and serialize deep-link params'
   })
   assert.equal(buildViewSearch({ prov: '62', zone: 'Z052', h: 1 }), '?prov=62&zone=Z052&h=1')
   assert.equal(buildViewSearch({ prov: null, zone: null, h: 0 }), '')
+})
+
+test('matchesRiskFilter filters probabilities against dynamic thresholds and urban mask', () => {
+  assert.equal(RISK_FILTER_OPTIONS.length, 4)
+  assert.equal(matchesRiskFilter(null, 'all', true, 0.19), true)
+  assert.equal(matchesRiskFilter(0.9, 'sedang', true, 0.19), false)
+  assert.equal(matchesRiskFilter(null, 'sedang', false, 0.19), false)
+
+  assert.equal(matchesRiskFilter(0.18, 'sedang', false, 0.19), false)
+  assert.equal(matchesRiskFilter(0.19, 'sedang', false, 0.19), true)
+  assert.equal(matchesRiskFilter(0.44, 'tinggi', false, 0.19), false)
+  assert.equal(matchesRiskFilter(0.45, 'tinggi', false, 0.19), true)
+  assert.equal(matchesRiskFilter(0.71, 'ekstrem', false, 0.19), false)
+  assert.equal(matchesRiskFilter(0.72, 'ekstrem', false, 0.19), true)
+})
+
+test('computeHorizonTrend computes direction, deltaPp, and handles partial horizons', () => {
+  assert.equal(computeHorizonTrend([{ horizon: 0, data: { prob_calibrated: 0.2 } }]), null)
+  assert.equal(
+    computeHorizonTrend([
+      { horizon: 0, data: { prob_calibrated: 0.2 } },
+      { horizon: 1, data: null },
+    ]),
+    null
+  )
+
+  const rising = computeHorizonTrend([
+    { horizon: 2, data: { prob_calibrated: 0.42 } },
+    { horizon: 0, data: { prob_calibrated: 0.2 } },
+    { horizon: 1, data: { prob_calibrated: 0.31 } },
+  ])
+  assert.equal(rising.direction, 'up')
+  assert.equal(rising.deltaPp, 22)
+  assert.deepEqual(
+    rising.points.map((p) => p.horizon),
+    [0, 1, 2]
+  )
+
+  const falling = computeHorizonTrend([
+    { horizon: 0, data: { prob_calibrated: 0.55 } },
+    { horizon: 2, data: { prob_calibrated: 0.4 } },
+  ])
+  assert.equal(falling.direction, 'down')
+  assert.equal(falling.deltaPp, -15)
+
+  const flat = computeHorizonTrend([
+    { horizon: 0, data: { prob_calibrated: 0.25 } },
+    { horizon: 1, data: { prob_calibrated: 0.26 } },
+    { horizon: 2, data: { prob_calibrated: 0.26 } },
+  ])
+  assert.equal(flat.direction, 'flat')
+  assert.equal(flat.deltaPp, 1)
 })

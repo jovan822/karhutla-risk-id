@@ -348,3 +348,49 @@ export function buildViewSearch({ prov = null, zone = null, h = 0 } = {}) {
   const qs = params.toString()
   return qs ? `?${qs}` : ''
 }
+
+export const RISK_FILTER_OPTIONS = [
+  { key: 'all', label: 'Semua' },
+  { key: 'sedang', label: 'Sedang+' },
+  { key: 'tinggi', label: 'Tinggi+' },
+  { key: 'ekstrem', label: 'Ekstrem' },
+]
+
+export function matchesRiskFilter(
+  prob,
+  filterKey = 'all',
+  isUrbanMasked = false,
+  decisionThreshold = DEFAULT_DECISION_THRESHOLD
+) {
+  if (!filterKey || filterKey === 'all') return true
+  if (isUrbanMasked || prob === null || prob === undefined || Number.isNaN(Number(prob))) {
+    return false
+  }
+  const p = Number(prob)
+  const { sedang, tinggi, ekstrem } = getRiskThresholds(decisionThreshold)
+  if (filterKey === 'ekstrem') return p >= ekstrem
+  if (filterKey === 'tinggi') return p >= tinggi
+  if (filterKey === 'sedang') return p >= sedang
+  return true
+}
+
+export function computeHorizonTrend(horizonItems) {
+  const valid = (Array.isArray(horizonItems) ? horizonItems : [])
+    .map((item) => ({
+      horizon: Number(item?.horizon),
+      prob: item?.data?.prob_calibrated === null || item?.data?.prob_calibrated === undefined
+        ? NaN
+        : Number(item.data.prob_calibrated),
+    }))
+    .filter((p) => Number.isFinite(p.horizon) && Number.isFinite(p.prob))
+    .sort((a, b) => a.horizon - b.horizon)
+
+  if (valid.length < 2) return null
+
+  const first = valid[0]
+  const last = valid[valid.length - 1]
+  const deltaPp = Math.round((last.prob - first.prob) * 100)
+  // +/-2 pp deadzone avoids labeling tiny calibration jitter as a trend
+  const direction = deltaPp >= 2 ? 'up' : deltaPp <= -2 ? 'down' : 'flat'
+  return { first, last, deltaPp, direction, points: valid }
+}
