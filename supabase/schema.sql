@@ -137,3 +137,98 @@ CREATE POLICY "Public read active_hotspot_areas" ON public.active_hotspot_areas 
 
 DROP POLICY IF EXISTS "Public read model_evaluations" ON public.model_evaluations;
 CREATE POLICY "Public read model_evaluations" ON public.model_evaluations FOR SELECT USING (true);
+
+-- 8. Tabel Arsip Prediksi H+0 & Verifikasi Aktual FIRMS (Tertutup untuk publik, dipakai cron untuk drift monitoring)
+CREATE TABLE IF NOT EXISTS public.prediction_archive (
+    zone_id TEXT NOT NULL REFERENCES public.monitoring_zones(zone_id) ON DELETE CASCADE,
+    forecast_date DATE NOT NULL,
+    prob_calibrated DOUBLE PRECISION NOT NULL,
+    risk_category TEXT NOT NULL,
+    decision_threshold DOUBLE PRECISION NOT NULL DEFAULT 0.19,
+    model_name TEXT,
+    observed_hotspot_count INTEGER,
+    observed_fire BOOLEAN,
+    verified_at TIMESTAMPTZ,
+    archived_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (zone_id, forecast_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_prediction_archive_date
+    ON public.prediction_archive(forecast_date DESC);
+
+-- 9. Tabel Ringkasan Metrik Verifikasi Live Berjalan (mis. 30 hari terakhir) untuk Website
+CREATE TABLE IF NOT EXISTS public.live_verification_metrics (
+    window_days INTEGER PRIMARY KEY,
+    date_start DATE NOT NULL,
+    date_end DATE NOT NULL,
+    total_samples INTEGER NOT NULL DEFAULT 0,
+    positive_samples INTEGER NOT NULL DEFAULT 0,
+    tp INTEGER NOT NULL DEFAULT 0,
+    fp INTEGER NOT NULL DEFAULT 0,
+    tn INTEGER NOT NULL DEFAULT 0,
+    fn INTEGER NOT NULL DEFAULT 0,
+    precision DOUBLE PRECISION,
+    recall DOUBLE PRECISION,
+    f1_score DOUBLE PRECISION,
+    pr_auc DOUBLE PRECISION,
+    brier_score DOUBLE PRECISION,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE public.prediction_archive ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.live_verification_metrics ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Public read live_verification_metrics" ON public.live_verification_metrics;
+CREATE POLICY "Public read live_verification_metrics"
+    ON public.live_verification_metrics FOR SELECT USING (true);
+
+-- 10. RPC Transaksional Atomic Swap untuk active_hotspots & active_hotspot_areas
+-- Mencegah pembaca frontend melihat duplikasi atau 0 titik panas sesaat saat cron menulis batch baru.
+CREATE OR REPLACE FUNCTION public.replace_active_hotspots(
+    p_hotspots JSONB DEFAULT '[]'::JSONB,
+    p_areas JSONB DEFAULT '[]'::JSONB
+)
+RETURNS VOID
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+BEGIN
+    DELETE FROM public.active_hotspots;
+    IF jsonb_typeof(p_hotspots) = 'array' AND jsonb_array_length(p_hotspots) > 0 THEN
+        INSERT INTO public.active_hotspots (
+            province_id, zone_id, lat, lon, confidence, frp, acq_datetime, pixel_geojson
+        )
+        SELECT
+            elem->>'province_id',
+            NULLIF(elem->>'zone_id', ''),
+            (elem->>'lat')::DOUBLE PRECISION,
+            (elem->>'lon')::DOUBLE PRECISION,
+            elem->>'confidence',
+            CASE
+                WHEN elem->>'frp' IS NULL OR elem->>'frp' = '' THEN NULL
+                ELSE (elem->>'frp')::DOUBLE PRECISION
+            END,
+            elem->>'acq_datetime',
+            elem->'pixel_geojson'
+        FROM jsonb_array_elements(p_hotspots) AS elem;
+    END IF;
+
+    DELETE FROM public.active_hotspot_areas;
+    IF jsonb_typeof(p_areas) = 'array' AND jsonb_array_length(p_areas) > 0 THEN
+        INSERT INTO public.active_hotspot_areas (
+            province_id, hotspot_count, union_area_km2, union_area_ha, updated_at
+        )
+        SELECT
+            elem->>'province_id',
+            (elem->>'hotspot_count')::INTEGER,
+            (elem->>'union_area_km2')::DOUBLE PRECISION,
+            (elem->>'union_area_ha')::DOUBLE PRECISION,
+            COALESCE((elem->>'updated_at')::TIMESTAMPTZ, NOW())
+        FROM jsonb_array_elements(p_areas) AS elem;
+    END IF;
+END;
+$$;
+
+REVOKE ALL ON FUNCTION public.replace_active_hotspots(JSONB, JSONB) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.replace_active_hotspots(JSONB, JSONB) TO service_role;

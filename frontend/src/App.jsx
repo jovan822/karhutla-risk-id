@@ -18,12 +18,14 @@ import SearchBar from './components/SearchBar'
 import DetailPanel from './components/DetailPanel'
 import {
   DEFAULT_DECISION_THRESHOLD,
+  RISK_FILTER_OPTIONS,
   buildProvinceSummaries,
   buildViewSearch,
   formatDateTimeWib,
   formatPercent,
   getRiskStyle,
   getRiskThresholds,
+  matchesRiskFilter,
   normalizeProvId,
   parseViewParams,
 } from './utils/riskHelpers'
@@ -42,12 +44,14 @@ export default function App() {
   const [activeHotspots, setActiveHotspots] = useState([])
   const [hotspotAreas, setHotspotAreas] = useState([])
   const [evaluations, setEvaluations] = useState([])
+  const [liveMetrics, setLiveMetrics] = useState(null)
   const [provincesGeo, setProvincesGeo] = useState(null)
   const [zonesGeo, setZonesGeo] = useState(null)
   const zonesGeoLoadingRef = useRef(false)
   const urlHydratedRef = useRef(false)
 
   const [horizon, setHorizon] = useState(() => parseViewParams(window.location.search).h)
+  const [riskFilter, setRiskFilter] = useState('all')
   const [showHeatmap, setShowHeatmap] = useState(true)
   const [showHotspots, setShowHotspots] = useState(true)
   const [basemap, setBasemap] = useState('dark')
@@ -94,6 +98,7 @@ export default function App() {
         hsRes,
         hsAreaRes,
         evalRes,
+        liveMetricRes,
         provGeoResp,
       ] = await Promise.all([
         supabase.from('provinces').select('*').order('name'),
@@ -111,6 +116,7 @@ export default function App() {
           .limit(3000),
         supabase.from('active_hotspot_areas').select('*'),
         supabase.from('model_evaluations').select('*').order('id'),
+        supabase.from('live_verification_metrics').select('*').eq('window_days', 30).maybeSingle(),
         fetch('/data/provinces_38.geojson'),
       ])
 
@@ -159,6 +165,7 @@ export default function App() {
       setActiveHotspots(hsRes.data || [])
       setHotspotAreas(hsAreaRes.data || [])
       setEvaluations(evalRes.data || [])
+      setLiveMetrics(liveMetricRes.error ? null : liveMetricRes.data || null)
       setProvincesGeo(provGeoJson)
       setIsDataStale(stale)
 
@@ -257,10 +264,15 @@ export default function App() {
 
   const topRiskProvinces = useMemo(() => {
     return Array.from(provinceSummaries.values())
-      .filter((p) => !p.is_urban_masked && p.maxProb !== null)
+      .filter(
+        (p) =>
+          !p.is_urban_masked &&
+          p.maxProb !== null &&
+          matchesRiskFilter(p.maxProb, riskFilter, false, activeThreshold)
+      )
       .sort((a, b) => b.maxProb - a.maxProb)
       .slice(0, 5)
-  }, [provinceSummaries])
+  }, [provinceSummaries, riskFilter, activeThreshold])
 
   const lastUpdated = useMemo(() => {
     if (predictions.length === 0) return null
@@ -357,6 +369,7 @@ export default function App() {
         activeHotspots={activeHotspots}
         activeThreshold={activeThreshold}
         horizon={horizon}
+        riskFilter={riskFilter}
         showHeatmap={showHeatmap}
         showHotspots={showHotspots}
         basemap={basemap}
@@ -498,10 +511,30 @@ export default function App() {
           <span className="text-[10px] text-slate-400">37 Prov. Aktif</span>
         </div>
 
+        <div className="mt-2 grid grid-cols-4 gap-1 rounded-lg border border-slate-800 bg-slate-950/70 p-0.5">
+          {RISK_FILTER_OPTIONS.map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              aria-pressed={riskFilter === opt.key}
+              onClick={() => setRiskFilter(opt.key)}
+              className={`rounded-md py-1 text-[10px] font-semibold transition ${
+                riskFilter === opt.key
+                  ? 'bg-orange-500 text-white shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
         <div className="mt-2.5 space-y-1.5">
           {topRiskProvinces.length === 0 ? (
             <div className="py-3 text-center text-xs text-slate-400">
-              Belum ada data untuk H+{horizon}.
+              {riskFilter === 'all'
+                ? `Belum ada data untuk H+${horizon}.`
+                : 'Tidak ada provinsi pada kategori ini.'}
             </div>
           ) : (
             topRiskProvinces.map((p, idx) => {
@@ -551,11 +584,14 @@ export default function App() {
           className="fixed bottom-4 right-3 z-[1080] inline-flex items-center gap-2 rounded-xl border border-slate-700/80 bg-slate-900/95 px-3.5 py-2.5 text-xs font-semibold text-slate-100 shadow-xl backdrop-blur-md transition hover:border-orange-500/60 lg:hidden"
         >
           <ListOrdered className="h-4 w-4 text-orange-400" />
-          <span>Top 5 &amp; Legenda</span>
+          <span>Top 5 &amp; Filter</span>
+          {riskFilter !== 'all' && (
+            <span className="h-2 w-2 rounded-full bg-orange-400" aria-hidden="true" />
+          )}
         </button>
       )}
 
-      {/* Drawer Mobile/Tablet untuk Top 5 Risiko, Waktu Update & Legenda */}
+      {/* Drawer Mobile/Tablet untuk Top 5 Risiko, Filter, Waktu Update & Legenda */}
       {mobileInfoOpen && (
         <div className="fixed inset-x-3 bottom-16 z-[1160] max-h-[70vh] overflow-y-auto rounded-2xl border border-slate-700/80 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-xl lg:hidden">
           <div className="flex items-center justify-between">
@@ -572,10 +608,30 @@ export default function App() {
             </button>
           </div>
 
+          <div className="mt-2.5 grid grid-cols-4 gap-1 rounded-lg border border-slate-800 bg-slate-950/70 p-0.5">
+            {RISK_FILTER_OPTIONS.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                aria-pressed={riskFilter === opt.key}
+                onClick={() => setRiskFilter(opt.key)}
+                className={`rounded-md py-1.5 text-[11px] font-semibold transition ${
+                  riskFilter === opt.key
+                    ? 'bg-orange-500 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <div className="mt-2.5 space-y-1.5">
             {topRiskProvinces.length === 0 ? (
               <div className="py-2 text-center text-xs text-slate-400">
-                Belum ada data untuk H+{horizon}.
+                {riskFilter === 'all'
+                  ? `Belum ada data untuk H+${horizon}.`
+                  : 'Tidak ada provinsi pada kategori ini.'}
               </div>
             ) : (
               topRiskProvinces.map((p, idx) => {
@@ -668,6 +724,7 @@ export default function App() {
             open={evalModalOpen}
             onClose={() => setEvalModalOpen(false)}
             evaluations={evaluations}
+            liveMetrics={liveMetrics}
           />
         </Suspense>
       )}

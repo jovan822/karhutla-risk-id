@@ -184,5 +184,106 @@ class TestWinnerModelArtifact(unittest.TestCase):
         self.assertLessEqual(float(cal_prob[0]), 1.0)
 
 
+class TestLiveOps(unittest.TestCase):
+    def setUp(self):
+        import live_ops
+
+        self.live_ops = live_ops
+
+    def test_extract_local_hotspot_counts_respects_timezone(self):
+        from datetime import timedelta, timezone
+
+        wib = timezone(timedelta(hours=7))
+        wit = timezone(timedelta(hours=9))
+        rows = [
+            # 16:30 UTC -> 23:30 WIB (hari sama) vs 01:30 WIT (hari berikutnya!)
+            {"zone_id": "Z001", "acq_datetime": "2026-08-10 1630 UTC"},
+            {"zone_id": "Z002", "acq_datetime": "2026-08-10 1630 UTC"},
+            {"zone_id": None, "acq_datetime": "2026-08-10 1630 UTC"},
+        ]
+        counts = self.live_ops.extract_local_hotspot_counts(
+            rows, {"Z001": wib, "Z002": wit}, default_tz=wib
+        )
+        self.assertEqual(counts, {("Z001", "2026-08-10"): 1, ("Z002", "2026-08-11"): 1})
+
+    def test_compute_live_verification_metrics_matches_exact_values_and_sklearn(self):
+        self.assertIsNone(self.live_ops.compute_live_verification_metrics([]))
+
+        verified = [
+            {"forecast_date": "2026-08-01", "prob_calibrated": 0.80, "decision_threshold": 0.19, "observed_fire": True},
+            {"forecast_date": "2026-08-01", "prob_calibrated": 0.30, "decision_threshold": 0.19, "observed_fire": False},
+            {"forecast_date": "2026-08-02", "prob_calibrated": 0.30, "decision_threshold": 0.19, "observed_fire": True},
+            {"forecast_date": "2026-08-02", "prob_calibrated": 0.05, "decision_threshold": 0.19, "observed_fire": False},
+            # Baris belum terverifikasi harus diabaikan
+            {"forecast_date": "2026-08-03", "prob_calibrated": 0.90, "decision_threshold": 0.19, "observed_fire": None},
+        ]
+        m = self.live_ops.compute_live_verification_metrics(verified, window_days=30)
+        self.assertEqual(m["total_samples"], 4)
+        self.assertEqual(m["positive_samples"], 2)
+        self.assertEqual((m["tp"], m["fp"], m["tn"], m["fn"]), (2, 1, 1, 0))
+        self.assertEqual(m["date_start"], "2026-08-01")
+        self.assertEqual(m["date_end"], "2026-08-02")
+        self.assertAlmostEqual(m["precision"], 0.6667, places=4)
+        self.assertAlmostEqual(m["recall"], 1.0, places=4)
+
+        if HAS_ML_STACK:
+            from sklearn.metrics import average_precision_score, brier_score_loss
+
+            y_true = [1, 0, 1, 0]
+            y_prob = [0.80, 0.30, 0.30, 0.05]
+            self.assertAlmostEqual(m["pr_auc"], float(average_precision_score(y_true, y_prob)), places=4)
+            self.assertAlmostEqual(m["brier_score"], float(brier_score_loss(y_true, y_prob)), places=4)
+
+    def test_build_alert_digest_and_webhook_dispatch(self):
+        from datetime import datetime, timedelta, timezone
+
+        wib = timezone(timedelta(hours=7))
+        now_wib = datetime(2026, 8, 15, 6, 17, tzinfo=wib)
+        zones_by_id = {
+            "Z001": {"province_id": "14", "kecamatan_name": "Bukit Batu", "kabupaten_name": "Bengkalis", "province_name": "Riau"},
+            "Z002": {"province_id": "62", "kecamatan_name": "Sebangau Kuala", "kabupaten_name": "Pulang Pisau", "province_name": "Kalimantan Tengah"},
+            "Z003": {"province_id": "16", "kecamatan_name": "Tulung Selapan", "kabupaten_name": "OKI", "province_name": "Sumatera Selatan"},
+        }
+        prev_h0 = {
+            "Z001": {"risk_category": "Tinggi"},
+            "Z002": {"risk_category": "Rendah"},
+            "Z003": {"risk_category": "Rendah"},
+        }
+        preds = [
+            {"zone_id": "Z001", "horizon": 0, "prob_calibrated": 0.78, "risk_category": "Ekstrem"},
+            {"zone_id": "Z002", "horizon": 0, "prob_calibrated": 0.52, "risk_category": "Tinggi"},  # lompat +2
+            {"zone_id": "Z003", "horizon": 0, "prob_calibrated": 0.25, "risk_category": "Sedang"},  # lompat +1 (skip)
+        ]
+
+        msg = self.live_ops.build_alert_digest(preds, prev_h0, zones_by_id, now_wib)
+        self.assertIsNotNone(msg)
+        self.assertIn("Bukit Batu", msg)
+        self.assertIn("Sebangau Kuala", msg)
+        self.assertNotIn("Tulung Selapan", msg)
+        self.assertIn("?prov=14&zone=Z001&h=0", msg)
+
+        calls = []
+
+        class _FakeResp:
+            def raise_for_status(self):
+                return None
+
+        def _fake_post(url, json=None, timeout=10):
+            calls.append((url, json))
+            return _FakeResp()
+
+        sent = self.live_ops.send_webhook_alert(
+            msg,
+            webhook_url="https://discord.example/hook",
+            telegram_bot_token="123:ABC",
+            telegram_chat_id="-100999",
+            http_post=_fake_post,
+        )
+        self.assertEqual(sent, ["webhook", "telegram"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("content", calls[0][1])
+        self.assertEqual(calls[1][1]["chat_id"], "-100999")
+
+
 if __name__ == "__main__":
     unittest.main()
