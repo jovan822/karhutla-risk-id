@@ -10,8 +10,14 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-NOAA_ONI_URL = "https://psl.noaa.gov/data/correlation/oni.data"
-NOAA_DMI_URL = "https://psl.noaa.gov/data/correlation/dmi.had.long.data"
+NOAA_ONI_URLS = (
+    "https://psl.noaa.gov/data/correlation/oni.data",
+    "https://psl.noaa.gov/data/timeseries/month/data/nino34.long.anom.data",
+)
+NOAA_DMI_URLS = (
+    "https://psl.noaa.gov/data/timeseries/month/data/dmi.had.long.data",
+    "https://psl.noaa.gov/gcos_wgsp/Timeseries/Data/dmi.had.long.data",
+)
 
 GROUP1_PERSISTENCE_FEATURES = [
     "fire_lag_1d",
@@ -76,25 +82,33 @@ def parse_psl_monthly_table(text: str, missing_abs_limit: float = 50.0) -> dict[
     return parsed
 
 
+def _download_first_ok(urls: tuple[str, ...], headers: dict) -> str:
+    import requests
+
+    last_exc = None
+    for url in urls:
+        try:
+            resp = requests.get(url, headers=headers, timeout=30)
+            resp.raise_for_status()
+            return resp.text
+        except Exception as exc:
+            last_exc = exc
+    raise last_exc
+
+
 def fetch_noaa_climate_indices(cache_csv: Path, refresh: bool = False):
     """
     Mengunduh ONI (ENSO Nino 3.4) & DMI (IOD) dari feed publik NOAA PSL dan menyimpannya ke CSV lokal.
     Mengembalikan DataFrame berkolom [year, month, oni_nino34, dmi_iod].
     """
     import pandas as pd
-    import requests
 
     if cache_csv.exists() and not refresh:
         return pd.read_csv(cache_csv)
 
     headers = {"User-Agent": "KarhutlaRisk-V3Research/1.0"}
-    oni_resp = requests.get(NOAA_ONI_URL, headers=headers, timeout=30)
-    oni_resp.raise_for_status()
-    dmi_resp = requests.get(NOAA_DMI_URL, headers=headers, timeout=30)
-    dmi_resp.raise_for_status()
-
-    oni_map = parse_psl_monthly_table(oni_resp.text)
-    dmi_map = parse_psl_monthly_table(dmi_resp.text)
+    oni_map = parse_psl_monthly_table(_download_first_ok(NOAA_ONI_URLS, headers))
+    dmi_map = parse_psl_monthly_table(_download_first_ok(NOAA_DMI_URLS, headers))
     all_keys = sorted(set(oni_map.keys()) | set(dmi_map.keys()))
 
     rows = [
