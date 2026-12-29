@@ -241,6 +241,10 @@ export const FEATURE_LABELS = {
   zone_month_fire_rate_norm: 'Kerawanan Musiman Zona Terstandar (per 500 km²)',
   drought_exposure: 'Indeks Paparan Kekeringan (VPD × Densitas)',
   drought_exposure_norm: 'Indeks Paparan Kekeringan Terstandar (VPD × Musiman)',
+  fire_lag_1d: 'Status Api Kemarin (H-1)',
+  fire_count_7d_lag: 'Akumulasi Hotspot 7 Hari Terakhir (H-7..H-1)',
+  days_since_last_fire: 'Jeda Hari Sejak Api Terakhir (1–30 hari)',
+  neighbor_hotspot_count_7d: 'Hotspot Zona Tetangga 7 Hari (Radius 75 km)',
 }
 
 /**

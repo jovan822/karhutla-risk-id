@@ -97,7 +97,7 @@ test('buildProvinceSummaries aggregates peak zone risk and urban mask properly',
   assert.equal(map.get('14').hotspotCount, 5)
 })
 
-test('v2 feature labels and spatial feature set are registered', () => {
+test('v2 and v3 feature labels and spatial feature set are registered', () => {
   for (const key of [
     'api_30d_mm',
     'temp_anomaly_7d',
@@ -105,6 +105,10 @@ test('v2 feature labels and spatial feature set are registered', () => {
     'zone_month_fire_rate_norm',
     'drought_exposure_norm',
     'log_area_km2',
+    'fire_lag_1d',
+    'fire_count_7d_lag',
+    'days_since_last_fire',
+    'neighbor_hotspot_count_7d',
   ]) {
     assert.ok(FEATURE_LABELS[key], `Missing label for ${key}`)
   }

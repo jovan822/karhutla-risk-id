@@ -229,6 +229,11 @@ def main():
     full_df["fire"] = full_df["fire"].fillna(0).astype(np.int8)
     full_df["daily_hotspot_count"] = full_df["daily_hotspot_count"].fillna(0).astype(np.int32)
 
+    # Fitur persistensi api kausal (<= t-1 hari) hasil audit 6-gerbang v3 (0% kebocoran hari berjalan)
+    from v3_features import PLAN_B_V3_PERSISTENCE, build_fire_persistence_features
+
+    full_df = build_fire_persistence_features(full_df, zones_df, neighbor_radius_km=75.0)
+
     dataset_cols = [
         "zone_id", "province_id", "date", "year", "month",
         "temp_max_c", "humidity_min_pct", "wind_speed_max_ms",
@@ -240,6 +245,7 @@ def main():
         "hist_fire_density", "hist_fire_day_rate",
         "zone_month_fire_rate", "zone_month_fire_rate_norm",
         "drought_exposure", "drought_exposure_norm",
+        *PLAN_B_V3_PERSISTENCE,
         "daily_hotspot_count", "fire",
     ]
 

@@ -330,3 +330,173 @@ def evaluate_feature_gates(
                     )
 
     return [decisions[f] for f in candidate_features]
+
+
+# 4 fitur pemenang hasil Audit 6-Gerbang Fase 4 (fire_count_3d_lag & Grup 2 di-drop)
+PLAN_B_V3_PERSISTENCE = [
+    "fire_lag_1d",
+    "fire_count_7d_lag",
+    "days_since_last_fire",
+    "neighbor_hotspot_count_7d",
+]
+
+
+def map_province_to_island(province_id) -> str:
+    """Memetakan kode BPS 2-digit provinsi ke 5 gugus pulau utama untuk evaluasi stratified."""
+    pid = str(province_id).strip().zfill(2)
+    if pid.startswith(("1", "2")):
+        return "Sumatera"
+    if pid.startswith(("3", "5")):
+        return "Jawa-Bali-Nusra"
+    if pid.startswith("6"):
+        return "Kalimantan"
+    if pid.startswith(("7", "8")):
+        return "Sulawesi-Maluku"
+    if pid.startswith("9"):
+        return "Papua"
+    return "Lainnya"
+
+
+def compute_live_fire_persistence(
+    zones: list[dict],
+    archive_rows: list[dict],
+    active_counts_by_key: dict[tuple[str, str], int],
+    local_today_by_zone: dict[str, object],
+    neighbor_radius_km: float = 75.0,
+    max_days_since: int = 30,
+) -> dict[str, dict]:
+    """
+    Menghitung 4 fitur persistensi api live (<= local_today - 1 hari) per zona dari gabungan
+    prediction_archive (30 hari terakhir) + titik panas FIRMS aktif 24 jam.
+    """
+    from datetime import timedelta
+
+    counts: dict[tuple[str, str], int] = {}
+    fired: dict[tuple[str, str], bool] = {}
+
+    for row in archive_rows or []:
+        zid = str(row.get("zone_id") or "")
+        fdate = str(row.get("forecast_date") or "")[:10]
+        if not zid or not fdate:
+            continue
+        cnt = int(row.get("observed_hotspot_count") or 0)
+        is_fire = bool(row.get("observed_fire")) or cnt > 0
+        key = (zid, fdate)
+        counts[key] = max(counts.get(key, 0), cnt)
+        fired[key] = fired.get(key, False) or is_fire
+
+    for (zid, fdate), cnt in (active_counts_by_key or {}).items():
+        if cnt <= 0:
+            continue
+        key = (str(zid), str(fdate)[:10])
+        counts[key] = max(counts.get(key, 0), int(cnt))
+        fired[key] = True
+
+    coord_map = {
+        str(z["zone_id"]): (float(z["lat"]), float(z["lon"]))
+        for z in (zones or [])
+        if z.get("zone_id") and z.get("lat") is not None and z.get("lon") is not None
+    }
+    zone_ids = list(coord_map.keys())
+    neighbors: dict[str, list[str]] = {zid: [] for zid in zone_ids}
+    for i, zi in enumerate(zone_ids):
+        lat1, lon1 = coord_map[zi]
+        for j in range(i + 1, len(zone_ids)):
+            zj = zone_ids[j]
+            lat2, lon2 = coord_map[zj]
+            if haversine_km(lat1, lon1, lat2, lon2) <= neighbor_radius_km:
+                neighbors[zi].append(zj)
+                neighbors[zj].append(zi)
+
+    result: dict[str, dict] = {}
+    for z in zones or []:
+        zid = str(z["zone_id"])
+        local_today = local_today_by_zone.get(zid)
+        if local_today is None:
+            result[zid] = {
+                "fire_lag_1d": 0,
+                "fire_count_7d_lag": 0.0,
+                "days_since_last_fire": max_days_since,
+                "neighbor_hotspot_count_7d": 0.0,
+            }
+            continue
+
+        d_lag1 = (local_today - timedelta(days=1)).isoformat()
+        fire_lag_1d = 1 if fired.get((zid, d_lag1), False) else 0
+
+        past_7_dates = [(local_today - timedelta(days=k)).isoformat() for k in range(1, 8)]
+        fire_count_7d = float(sum(counts.get((zid, d), 0) for d in past_7_dates))
+
+        nb_ids = neighbors.get(zid, [])
+        nb_count_7d = float(
+            sum(counts.get((nb, d), 0) for nb in nb_ids for d in past_7_dates)
+        )
+
+        days_since = max_days_since
+        for k in range(1, max_days_since + 1):
+            dk = (local_today - timedelta(days=k)).isoformat()
+            if fired.get((zid, dk), False):
+                days_since = k
+                break
+
+        result[zid] = {
+            "fire_lag_1d": fire_lag_1d,
+            "fire_count_7d_lag": round(fire_count_7d, 2),
+            "days_since_last_fire": int(days_since),
+            "neighbor_hotspot_count_7d": round(nb_count_7d, 2),
+        }
+    return result
+
+
+def compute_stratified_metrics(df, probs, threshold: float, compute_metrics_fn) -> dict:
+    """Menghitung metrik evaluasi terpecah per tahun (2024 vs 2025) & per gugus pulau."""
+    import numpy as np
+
+    probs_arr = np.asarray(probs, dtype=float)
+    y_arr = df["fire"].to_numpy(dtype=int)
+
+    def _eval_slice(mask):
+        idx = np.flatnonzero(mask)
+        if len(idx) == 0:
+            return None
+        y_sub = y_arr[idx]
+        p_sub = probs_arr[idx]
+        pos_cnt = int(y_sub.sum())
+        base = {
+            "samples": int(len(idx)),
+            "positive_samples": pos_cnt,
+            "positive_rate_pct": round(pos_cnt / len(idx) * 100.0, 2),
+        }
+        if len(np.unique(y_sub)) < 2:
+            base.update({"pr_auc": None, "roc_auc": None, "f1_5_score": None, "brier_score": None})
+            return base
+        m = compute_metrics_fn(y_sub, p_sub, threshold)
+        base.update({
+            "accuracy": m["accuracy"],
+            "precision": m["precision"],
+            "recall": m["recall"],
+            "f1_score": m["f1_score"],
+            "f1_5_score": m["f1_5_score"],
+            "roc_auc": m["roc_auc"],
+            "pr_auc": m["pr_auc"],
+            "brier_score": m["brier_score"],
+            "false_positive_rate": m["false_positive_rate"],
+        })
+        return base
+
+    by_year = {}
+    if "year" in df.columns:
+        for yr in sorted(df["year"].dropna().unique().tolist()):
+            rec = _eval_slice((df["year"] == yr).to_numpy())
+            if rec:
+                by_year[str(int(yr))] = rec
+
+    by_island = {}
+    if "province_id" in df.columns:
+        islands = df["province_id"].map(map_province_to_island)
+        for isl in ["Sumatera", "Kalimantan", "Jawa-Bali-Nusra", "Sulawesi-Maluku", "Papua"]:
+            rec = _eval_slice((islands == isl).to_numpy())
+            if rec:
+                by_island[isl] = rec
+
+    return {"by_year": by_year, "by_island": by_island}

@@ -72,6 +72,7 @@ from ml_utils import (  # noqa: F401
     normalize_fire_rate_to_ref_area,
 )
 from nrt_exclusion_rules import filter_nrt_static_hotspots
+from v3_features import compute_live_fire_persistence
 
 load_dotenv(REPO_ROOT / ".env")
 load_dotenv()
@@ -870,6 +871,41 @@ def main():
         for r in (h0_resp.data or [])
     }
 
+    # Sinkronkan FIRMS lebih dulu (non-fatal) agar fitur persistensi api v3 (<= H-1) selalu segar
+    firms_hotspots = None
+    try:
+        zones_gdf = gpd.read_file(ZONES_GEOJSON)
+        firms_hotspots = sync_active_hotspots(sb, zones_gdf, now_wib)
+    except Exception as exc:
+        print(f"[WARN FIRMS] Sinkronisasi titik panas aktif gagal, prediksi cuaca tetap aman: {exc}")
+
+    archive_30d_rows = []
+    try:
+        archive_30d_rows = fetch_prediction_archive_window(
+            sb, (today_wib - timedelta(days=31)).isoformat()
+        )
+    except Exception as exc:
+        if not _is_missing_db_object_error(exc, "prediction_archive"):
+            print(f"[WARN ARSIP] Gagal membaca riwayat persistensi 30h: {exc}")
+
+    zone_tz_map = {z["zone_id"]: get_province_tz(z["province_id"]) for z in zones}
+    local_today_by_zone = {
+        z["zone_id"]: now_utc.astimezone(zone_tz_map[z["zone_id"]]).date()
+        for z in zones
+    }
+    active_counts_by_key = (
+        extract_local_hotspot_counts(firms_hotspots, zone_tz_map, default_tz=WIB)
+        if firms_hotspots
+        else {}
+    )
+    live_persistence_map = compute_live_fire_persistence(
+        zones,
+        archive_rows=archive_30d_rows,
+        active_counts_by_key=active_counts_by_key,
+        local_today_by_zone=local_today_by_zone,
+        neighbor_radius_km=75.0,
+    )
+
     # P1: Tarik prakiraan BMKG secara paralel terukur (ThreadPoolExecutor + Global Rate Limiter)
     bmkg_by_zone = fetch_all_bmkg_forecasts_concurrent(zones)
 
@@ -879,7 +915,7 @@ def main():
 
     for z in zones:
         zid = z["zone_id"]
-        local_tz = get_province_tz(z["province_id"])
+        local_tz = zone_tz_map[zid]
         local_now = now_utc.astimezone(local_tz)
         local_today = local_now.date()
         local_is_afternoon = local_now.hour >= 12
@@ -948,6 +984,12 @@ def main():
         hist_day_rate = float(z_prof.get("hist_fire_day_rate", hist_dens))
         month_rate_map = z_prof.get("month_fire_rate", {})
         month_rate_norm_map = z_prof.get("month_fire_rate_norm", {})
+        z_pers = live_persistence_map.get(zid, {
+            "fire_lag_1d": 0,
+            "fire_count_7d_lag": 0.0,
+            "days_since_last_fire": 30,
+            "neighbor_hotspot_count_7d": 0.0,
+        })
 
         for (h, target_d, w), roll in zip(horizon_items, chained_feats):
             m = target_d.month
@@ -958,7 +1000,7 @@ def main():
                 )
             )
 
-            # Kompatibel mundur & maju (mendukung penuh fitur artefak model v1 maupun model v2)
+            # shortcut: H+1/H+2 freezes 7d fire load from latest observed H-1 state; upgrade to separate horizon models if H+2 calibration drifts
             feat_dict = {
                 "temp_max_c": w["temp_max_c"],
                 "humidity_min_pct": w["humidity_min_pct"],
@@ -984,6 +1026,10 @@ def main():
                 "drought_exposure_norm": round(roll["vpd_7d_mean"] * zm_rate_norm, 6),
                 "area_km2": area_km2,
                 "log_area_km2": round(float(np.log1p(max(area_km2, 1.0))), 4),
+                "fire_lag_1d": int(z_pers["fire_lag_1d"]),
+                "fire_count_7d_lag": float(z_pers["fire_count_7d_lag"]),
+                "days_since_last_fire": min(30, int(z_pers["days_since_last_fire"]) + int(h)),
+                "neighbor_hotspot_count_7d": float(z_pers["neighbor_hotspot_count_7d"]),
             }
             feature_rows.append([feat_dict[col] for col in feature_cols])
             meta_rows.append((zid, target_d.isoformat(), h, feat_dict))
@@ -1052,13 +1098,6 @@ def main():
         sb.table("weather_history_buffer").delete().lt(
             "obs_date", (today_wib - timedelta(days=45)).isoformat()
         ).execute()
-
-    firms_hotspots = None
-    try:
-        zones_gdf = gpd.read_file(ZONES_GEOJSON)
-        firms_hotspots = sync_active_hotspots(sb, zones_gdf, now_wib)
-    except Exception as exc:
-        print(f"[WARN FIRMS] Sinkronisasi titik panas aktif gagal, prediksi cuaca tetap aman: {exc}")
 
     archive_and_verify_predictions(
         sb,

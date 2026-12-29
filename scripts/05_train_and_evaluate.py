@@ -1,3 +1,4 @@
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -12,7 +13,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin, clone
-from sklearn.ensemble import RandomForestClassifier
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
@@ -32,6 +33,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from ml_utils import PlattLogitCalibrator, normalize_fire_rate_to_ref_area
+from v3_features import PLAN_B_V3_PERSISTENCE, compute_stratified_metrics
 
 DATA_DIR = REPO_ROOT / "data" / "processed" / "dataset"
 MODELS_DIR = REPO_ROOT / "models"
@@ -279,7 +281,7 @@ def build_unique_date_splits(
 
 
 def build_candidate_specs():
-    return {
+    specs = {
         "LightGBM": {
             "estimator": lgb.LGBMClassifier(
                 subsample_for_bin=80000,
@@ -327,6 +329,54 @@ def build_candidate_specs():
             "n_iter": 6,
         },
     }
+
+    try:
+        from xgboost import XGBClassifier
+
+        specs["XGBoost"] = {
+            "estimator": XGBClassifier(
+                eval_metric="logloss",
+                tree_method="hist",
+                random_state=42,
+                n_jobs=-1,
+            ),
+            "param_distributions": {
+                "n_estimators": [300, 450, 600],
+                "learning_rate": [0.02, 0.04, 0.06],
+                "max_depth": [5, 7, 9],
+                "min_child_weight": [10, 30, 60],
+                "subsample": [0.75, 0.85, 0.95],
+                "colsample_bytree": [0.70, 0.85, 1.0],
+                "reg_lambda": [1.0, 3.0, 5.0],
+            },
+            "n_iter": 12,
+        }
+    except ImportError:
+        pass
+
+    try:
+        from catboost import CatBoostClassifier
+
+        specs["CatBoost"] = {
+            "estimator": CatBoostClassifier(
+                loss_function="Logloss",
+                random_seed=42,
+                thread_count=-1,
+                verbose=0,
+                allow_writing_files=False,
+            ),
+            "param_distributions": {
+                "iterations": [400, 600, 800],
+                "learning_rate": [0.03, 0.05, 0.08],
+                "depth": [5, 6, 8],
+                "l2_leaf_reg": [3.0, 6.0, 10.0],
+            },
+            "n_iter": 8,
+        }
+    except ImportError:
+        pass
+
+    return specs
 
 
 def collect_multi_regime_calibration_pool(
@@ -421,21 +471,31 @@ def clean_params(params: dict) -> dict:
     }
 
 
+def _raw_feature_importance(model, n_features: int) -> np.ndarray:
+    if isinstance(model, VotingClassifier) and hasattr(model, "estimators_"):
+        normed = []
+        for sub in model.estimators_:
+            r = _raw_feature_importance(sub, n_features)
+            tot = r.sum()
+            normed.append(r / tot if tot > 0 else np.zeros(n_features, dtype=float))
+        return np.mean(normed, axis=0) if normed else np.ones(n_features, dtype=float)
+    if hasattr(model, "booster_"):
+        return np.asarray(model.booster_.feature_importance(importance_type="gain"), dtype=float)
+    if hasattr(model, "get_feature_importance"):
+        return np.asarray(model.get_feature_importance(), dtype=float)
+    if hasattr(model, "feature_importances_"):
+        return np.asarray(model.feature_importances_, dtype=float)
+    if isinstance(model, Pipeline) and hasattr(model.named_steps["clf"], "coef_"):
+        return np.abs(model.named_steps["clf"].coef_[0])
+    return np.ones(n_features, dtype=float)
+
+
 def extract_feature_importance(model, feature_names: list) -> dict:
     """
-    Mengekstrak kontribusi fitur berbasis Information Gain (loss reduction) untuk LightGBM,
-    Gini Decrease untuk Random Forest, atau |koefisien terstandar| untuk Logistic Regression
-    (bukan sekadar frekuensi split).
+    Mengekstrak kontribusi fitur berbasis Information Gain (GBDT), Gini Decrease (RF),
+    |koefisien terstandar| (LR), atau rata-rata ternormalisasi untuk Soft-Voting Ensemble.
     """
-    if hasattr(model, "booster_"):
-        raw = np.asarray(model.booster_.feature_importance(importance_type="gain"), dtype=float)
-    elif hasattr(model, "feature_importances_"):
-        raw = np.asarray(model.feature_importances_, dtype=float)
-    elif isinstance(model, Pipeline) and hasattr(model.named_steps["clf"], "coef_"):
-        raw = np.abs(model.named_steps["clf"].coef_[0])
-    else:
-        raw = np.ones(len(feature_names), dtype=float)
-
+    raw = _raw_feature_importance(model, len(feature_names))
     total = raw.sum()
     pct = (raw / total * 100.0) if total > 0 else np.zeros_like(raw)
     pairs = sorted(zip(feature_names, pct), key=lambda x: x[1], reverse=True)
@@ -703,14 +763,150 @@ def train_and_validate_scenario(
             "scenario": scenario_name,
         }
 
+    # Bangun & uji Soft-Voting Ensemble dari 2-3 model berbasis pohon terbaik di skenario ini
+    tree_logs = sorted(
+        [l for l in tuning_logs if l["model_name"] != "Logistic Regression"],
+        key=lambda l: l["cv_summary"]["pr_auc_mean"],
+        reverse=True,
+    )
+    top_members = tree_logs[:3] if len(tree_logs) >= 2 else tuning_logs[:2]
+    if len(top_members) >= 2:
+        member_names = [m["model_name"] for m in top_members]
+        ens_name = f"Soft-Voting Ensemble ({' + '.join(member_names)})"
+        print(f"  [1/2] {N_SPLITS}-Fold CV {ens_name}...", flush=True)
+
+        def _make_voting():
+            return VotingClassifier(
+                estimators=[
+                    (
+                        m["model_name"].lower().replace(" ", "_"),
+                        clone(artifacts[(scenario_name, m["model_name"])]["base_model"]),
+                    )
+                    for m in top_members
+                ],
+                voting="soft",
+            )
+
+        if uses_spatial:
+            ens_cv_template = Pipeline([
+                (
+                    "spatial",
+                    FoldSpatialFeaturesTransformer(
+                        feature_cols=features,
+                        zone_col="__zone_key__",
+                        date_col="__date_key__",
+                        hotspot_col="__hotspot_count__",
+                        area_col="__area_km2__",
+                    ),
+                ),
+                ("model", _make_voting()),
+            ])
+        else:
+            ens_cv_template = _make_voting()
+
+        ens_fold_rows = []
+        for f_idx, (tr_idx, va_idx) in enumerate(cv_splits, start=1):
+            est = clone(ens_cv_template)
+            est.fit(X_train_cv.iloc[tr_idx], y_train[tr_idx])
+            p_va = est.predict_proba(X_train_cv.iloc[va_idx])[:, 1]
+            fm = compute_classification_metrics(y_train[va_idx], p_va, 0.5)
+            ens_fold_rows.append({
+                "fold": f_idx,
+                "accuracy": fm["accuracy"],
+                "precision": fm["precision"],
+                "recall": fm["recall"],
+                "f1_score": fm["f1_score"],
+                "roc_auc": fm["roc_auc"],
+                "pr_auc": fm["pr_auc"],
+            })
+
+        ens_cv_summary = {}
+        for m_key, out_prefix in [
+            ("accuracy", "accuracy"),
+            ("precision", "precision"),
+            ("recall", "recall"),
+            ("f1_score", "f1"),
+            ("roc_auc", "roc_auc"),
+            ("pr_auc", "pr_auc"),
+        ]:
+            vals = [r[m_key] for r in ens_fold_rows]
+            ens_cv_summary[f"{out_prefix}_mean"] = round(float(np.mean(vals)), 4)
+            ens_cv_summary[f"{out_prefix}_std"] = round(float(np.std(vals)), 4)
+
+        ens_final = _make_voting()
+        ens_final.fit(X_train_prod, y_train)
+        raw_val_ens = ens_final.predict_proba(X_val)[:, 1]
+        cal_probs_pool, cal_y_pool = collect_multi_regime_calibration_pool(
+            ens_cv_template,
+            X_train_cv,
+            y_train,
+            cv_splits,
+            raw_val_ens,
+            y_val,
+            recent_folds=3,
+        )
+        calibrator, cal_name, cal_diag = fit_best_calibrator(cal_probs_pool, cal_y_pool)
+        best_thresh = find_best_threshold(cal_y_pool, calibrator.transform(cal_probs_pool))
+        val_metrics = compute_classification_metrics(y_val, calibrator.transform(raw_val_ens), best_thresh)
+
+        print(
+            f"  [2/2] Selesai! CV PR-AUC: {ens_cv_summary['pr_auc_mean']:.4f} ± {ens_cv_summary['pr_auc_std']:.4f} | "
+            f"Val PR-AUC: {val_metrics['pr_auc']:.4f} | Val F1.5: {val_metrics['f1_5_score']:.4f} | Thresh: {best_thresh}"
+        )
+
+        tuning_logs.append({
+            "scenario": scenario_name,
+            "model_name": ens_name,
+            "cv_strategy": cv_label,
+            "tuning_method": f"SoftVotingClassifier({', '.join(member_names)})",
+            "threshold_objective": "F1.5-Score with FPR <= 0.16 guardrail on Multi-Regime OOF + Val 2023",
+            "calibration_comparison": cal_diag,
+            "best_params": {"members": member_names, "voting": "soft"},
+            "decision_threshold": best_thresh,
+            "fold_date_ranges": fold_ranges,
+            "cv_summary": ens_cv_summary,
+            "cv_per_fold": ens_fold_rows,
+            "val_2023_metrics": val_metrics,
+        })
+        for fold_row in ens_fold_rows:
+            cv_rows_csv.append({
+                "scenario": scenario_name,
+                "model_name": ens_name,
+                "cv_strategy": cv_label,
+                "fold": f"Fold {fold_row['fold']}",
+                **{k: fold_row[k] for k in ("accuracy", "precision", "recall", "f1_score", "roc_auc", "pr_auc")},
+            })
+        cv_rows_csv.append({
+            "scenario": scenario_name,
+            "model_name": ens_name,
+            "cv_strategy": cv_label,
+            "fold": "Mean ± Std",
+            "accuracy": f"{ens_cv_summary['accuracy_mean']:.4f} ± {ens_cv_summary['accuracy_std']:.4f}",
+            "precision": f"{ens_cv_summary['precision_mean']:.4f} ± {ens_cv_summary['precision_std']:.4f}",
+            "recall": f"{ens_cv_summary['recall_mean']:.4f} ± {ens_cv_summary['recall_std']:.4f}",
+            "f1_score": f"{ens_cv_summary['f1_mean']:.4f} ± {ens_cv_summary['f1_std']:.4f}",
+            "roc_auc": f"{ens_cv_summary['roc_auc_mean']:.4f} ± {ens_cv_summary['roc_auc_std']:.4f}",
+            "pr_auc": f"{ens_cv_summary['pr_auc_mean']:.4f} ± {ens_cv_summary['pr_auc_std']:.4f}",
+        })
+        artifacts[(scenario_name, ens_name)] = {
+            "base_model": ens_final,
+            "calibrator": calibrator,
+            "calibration_method": cal_name,
+            "features": features,
+            "threshold": best_thresh,
+            "model_name": ens_name,
+            "scenario": scenario_name,
+        }
+
     return tuning_logs, cv_rows_csv, artifacts
 
 
 def evaluate_on_test_set(
     all_artifacts: dict, winner_key: tuple[str, str], test_df: pd.DataFrame
-) -> list[dict]:
+) -> tuple[list[dict], np.ndarray]:
     y_test = test_df["fire"].values
     results = []
+    winner_cal_probs = None
 
     for (scenario_name, model_name), art in all_artifacts.items():
         X_test = test_df[art["features"]]
@@ -719,6 +915,9 @@ def evaluate_on_test_set(
 
         m = compute_classification_metrics(y_test, cal_test_prob, art["threshold"])
         feat_imp = extract_feature_importance(art["base_model"], art["features"])
+        is_winner = (scenario_name, model_name) == winner_key
+        if is_winner:
+            winner_cal_probs = cal_test_prob
 
         results.append({
             "model_name": model_name,
@@ -739,20 +938,51 @@ def evaluate_on_test_set(
             "p99_calibrated_prob": round(float(np.percentile(cal_test_prob, 99)), 4),
             "confusion_matrix": m["confusion_matrix"],
             "feature_importance_pct": feat_imp,
-            "is_active": (scenario_name, model_name) == winner_key,
+            "is_active": is_winner,
         })
 
-    return results
+    return results, winner_cal_probs
+
+
+def _check_extra_runtime_deps(model) -> list[str]:
+    found = set()
+    stack = [model]
+    while stack:
+        cur = stack.pop()
+        mod = type(cur).__module__.split(".")[0]
+        if mod in {"xgboost", "catboost"}:
+            found.add(mod)
+        if hasattr(cur, "estimators_"):
+            stack.extend(cur.estimators_)
+    return sorted(found)
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Pelatihan, kalibrasi multi-rezim, & evaluasi stratified model Karhutla.")
+    parser.add_argument(
+        "--force-promote",
+        action="store_true",
+        help="Tetap timpa models/winner_model.joblib meskipun Test PR-AUC lebih rendah dari baseline sebelumnya.",
+    )
+    args = parser.parse_args()
+
     print("Memuat dataset Train (2013-2022), Val (2023), dan Test (2024-2025)...")
     train_df = ensure_v2_derived_columns(pd.read_parquet(DATA_DIR / "train_2013_2022.parquet"))
     val_df = ensure_v2_derived_columns(pd.read_parquet(DATA_DIR / "val_2023.parquet"))
     test_df = ensure_v2_derived_columns(pd.read_parquet(DATA_DIR / "test_2024_2025.parquet"))
 
     plan_a_features = [c for c in PLAN_A_V2_CANDIDATES if c in train_df.columns]
-    plan_b_features = plan_a_features + [c for c in PLAN_B_SPATIAL_V2 if c in train_df.columns]
+    v3_pers_cols = [c for c in PLAN_B_V3_PERSISTENCE if c in train_df.columns]
+    plan_b_features = (
+        plan_a_features
+        + [c for c in PLAN_B_SPATIAL_V2 if c in train_df.columns]
+        + v3_pers_cols
+    )
+    plan_b_label = (
+        "Plan B (Peat-Drought + Area-Normalized Spatial + Fire Persistence v3)"
+        if v3_pers_cols
+        else "Plan B (Peat-Drought + Area-Normalized Spatial & Seasonality)"
+    )
 
     train_sorted, _, zone_col = prepare_sorted_train(train_df)
     cv_splits, fold_ranges = build_unique_date_splits(
@@ -776,7 +1006,7 @@ def main():
         fold_ranges,
     )
     log_b, csv_b, art_b = train_and_validate_scenario(
-        "Plan B (Peat-Drought + Area-Normalized Spatial & Seasonality)",
+        plan_b_label,
         plan_b_features,
         train_sorted,
         val_df,
@@ -808,11 +1038,49 @@ def main():
         f"Val F1.5: {winner_cv_log['val_2023_metrics']['f1_5_score']:.4f})"
     )
 
-    all_results = evaluate_on_test_set(all_artifacts, winner_key, test_df)
+    all_results, winner_cal_probs = evaluate_on_test_set(all_artifacts, winner_key, test_df)
     winner_rec = next(r for r in all_results if r["is_active"])
+    stratified_eval = compute_stratified_metrics(
+        test_df, winner_cal_probs, winner_rec["decision_threshold"], compute_classification_metrics
+    )
 
+    # Guardrail promosi: jangan menimpa model produksi jika Test PR-AUC turun > 0.002 dari baseline aktif
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    joblib.dump(all_artifacts[winner_key], MODELS_DIR / "winner_model.joblib")
+    prev_pr_auc = None
+    metrics_path = MODELS_DIR / "model_metrics.json"
+    if metrics_path.exists():
+        try:
+            prev_payload = json.loads(metrics_path.read_text(encoding="utf-8"))
+            prev_pr_auc = float(prev_payload.get("active_winner", {}).get("pr_auc"))
+        except Exception:
+            prev_pr_auc = None
+
+    should_promote = (
+        args.force_promote
+        or prev_pr_auc is None
+        or float(winner_rec["pr_auc"]) >= prev_pr_auc - 0.002
+    )
+    if should_promote:
+        joblib.dump(all_artifacts[winner_key], MODELS_DIR / "winner_model.joblib")
+        print(
+            f"[PROMOSI OK] models/winner_model.joblib diperbarui "
+            f"(Test PR-AUC: {winner_rec['pr_auc']:.4f}"
+            + (f" vs baseline {prev_pr_auc:.4f})" if prev_pr_auc is not None else ")")
+        )
+    else:
+        cand_path = MODELS_DIR / "candidate_winner_model.joblib"
+        joblib.dump(all_artifacts[winner_key], cand_path)
+        print(
+            f"[GUARDRAIL PROMOSI] Test PR-AUC ({winner_rec['pr_auc']:.4f}) lebih rendah dari baseline "
+            f"({prev_pr_auc:.4f}); winner_model.joblib lama DIPERTAHANKAN. Kandidat disimpan ke {cand_path}."
+        )
+
+    extra_deps = _check_extra_runtime_deps(all_artifacts[winner_key]["base_model"])
+    if extra_deps:
+        print(
+            f"[PERHATIAN DEPENDENSI] Model pemenang memakai paket {extra_deps}; "
+            "pastikan versinya dikunci di requirements.txt sebelum push agar cron GitHub Actions kompatibel!"
+        )
 
     pos_rate = test_df["fire"].mean() * 100.0
     metrics_payload = {
@@ -836,11 +1104,18 @@ def main():
             "roc_auc": winner_rec["roc_auc"],
             "decision_threshold": winner_rec["decision_threshold"],
         },
+        "stratified_evaluation": stratified_eval,
         "models": all_results,
     }
-    (MODELS_DIR / "model_metrics.json").write_text(
-        json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8"
-    )
+    if should_promote:
+        metrics_path.write_text(
+            json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+    else:
+        (MODELS_DIR / "candidate_model_metrics.json").write_text(
+            json.dumps(metrics_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+
     (MODELS_DIR / "cv_tuning_report.json").write_text(
         json.dumps(all_tuning_logs, indent=2, ensure_ascii=False), encoding="utf-8"
     )
@@ -853,9 +1128,9 @@ def main():
         cv_df.to_csv(fallback_path, sep=",", index=False, encoding="utf-8")
         print(f"[WARNING] {cv_path} terkunci (tutup Excel). Hasil disimpan ke: {fallback_path}")
 
-    print("\n" + "=" * 86)
+    print("\n" + "=" * 92)
     print("RINGKASAN EVALUASI FINAL BLIND TEST SET (2024-2025 - IMBALANCED ALAMI)")
-    print("=" * 86)
+    print("=" * 92)
     summary_df = pd.DataFrame([
         {
             "Skenario": "Plan A" if "Plan A" in r["scenario"] else "Plan B",
@@ -874,6 +1149,16 @@ def main():
         for r in all_results
     ])
     print(summary_df.to_string(index=False))
+
+    print("\nEVALUASI STRATIFIED MODEL PEMENANG — PER TAHUN (2024 vs 2025):")
+    if stratified_eval["by_year"]:
+        yr_df = pd.DataFrame([{"Tahun": k, **v} for k, v in stratified_eval["by_year"].items()])
+        print(yr_df[["Tahun", "samples", "positive_rate_pct", "precision", "recall", "f1_5_score", "pr_auc", "roc_auc", "brier_score"]].to_string(index=False))
+
+    print("\nEVALUASI STRATIFIED MODEL PEMENANG — PER GUGUS PULAU:")
+    if stratified_eval["by_island"]:
+        isl_df = pd.DataFrame([{"Pulau": k, **v} for k, v in stratified_eval["by_island"].items()])
+        print(isl_df[["Pulau", "samples", "positive_rate_pct", "precision", "recall", "f1_5_score", "pr_auc", "roc_auc", "brier_score"]].to_string(index=False))
 
     print(f"\nModel Pemenang Aktif : {winner_rec['model_name']} [{winner_rec['scenario']}]")
     print(f"Metode Kalibrasi     : {winner_rec['calibration_method']} (Multi-Regime 2018-2023)")
