@@ -1,0 +1,6 @@
+experiment,n_features,calibration,threshold,cv_pr_auc_mean,cv_pr_auc_std,val_pr_auc,val_f1_5,test_pr_auc,test_roc_auc,test_f1,test_f1_5,test_precision,test_recall,test_fpr,test_brier
+Baseline v2 (Plan B),18,PlattLogitSigmoid,0.19,0.4988,0.1388,0.625,0.6144,0.4069,0.854,0.4224,0.4772,0.3254,0.602,0.111,0.0601
+v2 + Grup 1 (Fire Persistence),23,PlattLogitSigmoid,0.19,0.5958,0.132,0.6925,0.6563,0.4912,0.8802,0.4758,0.524,0.3838,0.6256,0.0893,0.055
+v2 + Grup 2 (ENSO/IOD M-1),20,PlattLogitSigmoid,0.19,0.4903,0.1283,0.628,0.6193,0.4098,0.8516,0.4158,0.4742,0.3149,0.6116,0.1183,0.0604
+v2 + Grup 1 + Grup 2,25,PlattLogitSigmoid,0.19,0.5923,0.1315,0.6908,0.6563,0.4915,0.8797,0.4692,0.5237,0.3693,0.6432,0.0977,0.0551
+v2 + Pruned KEEP (4 fitur),22,PlattLogitSigmoid,0.19,0.5912,0.1312,0.691,0.6561,0.4886,0.8785,0.4693,0.5209,0.3733,0.632,0.0944,0.0553

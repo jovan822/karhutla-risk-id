@@ -1,0 +1,28 @@
+[
+  {
+    "target_geometry": "Poligon Kecamatan (area_km2 bervariasi)",
+    "test_pos_rate_pct": 8.17,
+    "calibration": "PlattLogitSigmoid",
+    "threshold": 0.19,
+    "test_pr_auc": 0.4732,
+    "test_roc_auc": 0.8669,
+    "test_f1_5": 0.5035,
+    "test_fpr": 0.0893,
+    "test_brier": 0.0562,
+    "spearman_area_vs_pred": 0.1964,
+    "spearman_area_vs_actual": 0.072
+  },
+  {
+    "target_geometry": "Grid Seragam 0.25\u00b0 x 0.25\u00b0 (~770 km\u00b2)",
+    "test_pos_rate_pct": 5.37,
+    "calibration": "PlattLogitSigmoid",
+    "threshold": 0.2,
+    "test_pr_auc": 0.4226,
+    "test_roc_auc": 0.8806,
+    "test_f1_5": 0.4667,
+    "test_fpr": 0.0477,
+    "test_brier": 0.0389,
+    "spearman_area_vs_pred": -0.0345,
+    "spearman_area_vs_actual": -0.0372
+  }
+]

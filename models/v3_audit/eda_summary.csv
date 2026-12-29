@@ -1,0 +1,8 @@
+feature,missing_pct_all,train_mean_neg,train_mean_pos,train_median_neg,train_median_pos,train_skew,val_shift_z,test_shift_z
+fire_lag_1d,0.0,0.0696,0.5338,0.0,1.0,2.202,0.08,-0.143
+fire_count_3d_lag,0.0,0.7905,33.0201,0.0,3.0,31.958,-0.019,-0.072
+fire_count_7d_lag,0.0,2.2504,74.3268,0.0,8.0,29.12,-0.02,-0.077
+days_since_last_fire,0.0,18.5593,4.8288,22.0,1.0,-0.062,-0.119,0.186
+neighbor_hotspot_count_7d,0.0,3.5584,83.2171,0.0,3.0,28.871,-0.017,-0.072
+oni_nino34,0.0,0.074,0.3356,-0.11,0.2,0.995,0.599,0.078
+dmi_iod,0.0,0.0527,0.1191,0.02,0.121,0.246,1.442,-0.028
